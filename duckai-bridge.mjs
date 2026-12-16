@@ -88,7 +88,11 @@ const MODELS = [
   { id: "gpt-5.4-mini", name: "GPT-5.4 mini", images: true },
   { id: "mistral-small-2603", name: "Mistral Small 4", images: false },
   { id: "tinfoil/gpt-oss-120b", name: "gpt-oss 120B", images: false },
-  { id: "tinfoil/gemma4-31b", name: "Gemma 4 31B", images: true }
+  { id: "tinfoil/gemma4-31b", name: "Gemma 4 31B", images: true },
+  // Signed-out gemini.google.com answers from this machine, so the same
+  // browser carries it: a second tab is driven through its own composer
+  // because Google publishes no endpoint a page can call.
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", images: true, lane: "gemini" }
 ];
 
 /** The chat body duck.ai's own page sends, minus the resumable-stream key. */
@@ -121,6 +125,7 @@ function proxyOption() {
 
 let browser = null;
 let page = null;
+let geminiPage = null;
 let queue = Promise.resolve();
 let lastCallAt = 0;
 
@@ -383,6 +388,103 @@ function send(response, status, payload) {
   response.end(body);
 }
 
+/**
+ * Signed-out gemini.google.com/app has a composer but no public endpoint, so
+ * the lane drives the page itself: a fresh chat per call (no shared history
+ * between callers), the folded prompt typed into the box, the send button
+ * pressed, and the last `model-response` read until it stops changing.
+ */
+async function ensureGeminiPage() {
+  await ensurePage();
+  if (geminiPage !== null && !geminiPage.isClosed()) {
+    return geminiPage;
+  }
+  console.log("duckai-bridge: opening gemini.google.com");
+  geminiPage = await browser.newPage();
+  await geminiPage.goto("https://gemini.google.com/app", {
+    waitUntil: "domcontentloaded",
+    timeout: 180_000
+  });
+  await geminiPage.waitForTimeout(2500);
+  return geminiPage;
+}
+
+async function askGemini(messages) {
+  const tab = await ensureGeminiPage();
+  const prompt = historyPrompt(messages);
+  await tab.goto("https://gemini.google.com/app", {
+    waitUntil: "domcontentloaded",
+    timeout: 180_000
+  });
+  const box = await tab.waitForSelector('div[contenteditable="true"]', { timeout: 90_000 });
+  await tab.waitForTimeout(600);
+  await box.click();
+  await tab.keyboard.insertText(prompt);
+  await tab.waitForTimeout(300);
+  const send = await tab.$('button[aria-label*="Send" i]');
+  if (send !== null) {
+    await send.click();
+  } else {
+    await tab.keyboard.press("Enter");
+  }
+  let last = "";
+  let stable = 0;
+  const until = Date.now() + 180_000;
+  await tab.waitForTimeout(1200);
+  while (Date.now() < until) {
+    const state = await tab.evaluate(() => {
+      const replies = Array.from(document.querySelectorAll("model-response"));
+      const last = replies[replies.length - 1];
+      const body = last?.querySelector(".model-response-text") ?? last;
+      const text =
+        body === undefined || body === null
+          ? ""
+          : String(body.innerText ?? body.textContent ?? "")
+              .replace(/^Gemini said\s*/i, "")
+              .trim();
+      const busy = document.querySelector('button[aria-label*="Stop" i]') !== null;
+      return { text, busy };
+    });
+    if (state.text !== '' && state.text === last && !state.busy) {
+      stable += 1;
+      if (stable >= 2) {
+        break;
+      }
+    } else {
+      stable = 0;
+      last = state.text;
+    }
+    await tab.waitForTimeout(1000);
+  }
+  if (last === "") {
+    return { status: 0, body: "", error: "gemini.google.com never answered" };
+  }
+  return { status: 200, body: last, error: "" };
+}
+
+/** Earlier turns travel as text, because a fresh chat has no session. */
+function historyPrompt(messages) {
+  const turns = messages
+    .map((message) => ({
+      role: String(message?.role ?? "user"),
+      content: Array.isArray(message?.content)
+        ? message.content
+            .map((part) => (typeof part?.text === "string" ? part.text : ""))
+            .join(" ")
+        : String(message?.content ?? "")
+    }))
+    .filter((turn) => turn.content.trim() !== "");
+  const question = turns.length > 0 ? turns[turns.length - 1].content.trim() : "";
+  const earlier = turns.slice(0, -1);
+  if (earlier.length === 0) {
+    return question;
+  }
+  const lines = earlier.map(
+    (turn) => `${turn.role === "assistant" ? "Assistant" : "User"}: ${turn.content.trim()}`
+  );
+  return `${lines.join("\n")}\nUser: ${question}`;
+}
+
 function readBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -486,7 +588,11 @@ const server = createServer(async (request, response) => {
       }
       lastCallAt = Date.now();
       try {
-        resolve(await ask(model, messages));
+        resolve(
+          MODELS.find((entry) => entry.id === model)?.lane === "gemini"
+            ? await askGemini(messages)
+            : await ask(model, messages)
+        );
       } catch (error) {
         resolve({ status: 0, body: "", error: String(error) });
       }
@@ -498,7 +604,13 @@ const server = createServer(async (request, response) => {
     result.status === 429 ||
     HUMAN_GATE.test(result.body) ||
     result.error === "no challenge";
-  const answer = result.status === 200 ? readAnswer(result.body) : { text: "", error: "" };
+  const geminiLane = MODELS.find((entry) => entry.id === model)?.lane === "gemini";
+  const answer =
+    result.status === 200
+      ? geminiLane
+        ? { text: result.body.trim(), error: "" }
+        : readAnswer(result.body)
+      : { text: "", error: "" };
   const duckError =
     answer.text !== ""
       ? ""
@@ -511,8 +623,8 @@ const server = createServer(async (request, response) => {
             : result.error;
 
   let text = answer.text;
-  let source = "duck.ai";
-  if (text === "" && FALLBACK && messages.length > 0) {
+  let source = geminiLane ? "gemini" : "duck.ai";
+  if (text === "" && FALLBACK && !geminiLane && messages.length > 0) {
     console.log(`duckai-bridge: falling back to Pollinations (${duckError})`);
     const fallback = await askFallback(messages).catch((error) => {
       console.log(`duckai-bridge: fallback failed: ${String(error)}`);
