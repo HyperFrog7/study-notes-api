@@ -224,9 +224,19 @@ async function ask(model, messages, state) {
   try {
     let result = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const bootBegan = Date.now();
       const tab = await ensurePage();
+      const bootMs = Date.now() - bootBegan;
+      const evaluateBegan = Date.now();
       try {
         result = await evaluateAsk(tab, model, messages, id);
+        if (state !== undefined) {
+          state.timing = {
+            ...(result.timing ?? {}),
+            boot: bootMs,
+            evaluate: Date.now() - evaluateBegan
+          };
+        }
       } catch (error) {
         const message = String(error);
         console.log(`duckai-bridge: evaluate failed: ${message}`);
@@ -284,6 +294,14 @@ async function ask(model, messages, state) {
 function evaluateAsk(tab, model, messages, id) {
   return tab.evaluate(
     async ({ model, messages, body, origin, id }) => {
+      // Where a slow first token goes: the challenge round trip, the chat
+      // request's own time to first byte, or the model thinking. Reported in
+      // /health so the split is measured rather than guessed.
+      const timing = {};
+      const mark = (name, from) => {
+        timing[name] = Math.round(performance.now() - from);
+      };
+      const began = performance.now();
       const hash = async (raw) => {
         const digest = await crypto.subtle.digest(
           "SHA-256",
@@ -295,6 +313,7 @@ function evaluateAsk(tab, model, messages, id) {
       const status = await fetch("/duckchat/v1/status", {
         headers: { "x-vqd-accept": "1" }
       });
+      mark("challenge", began);
       const challenge = status.headers.get("x-vqd-hash-1");
       if (status.status !== 200 || challenge === null) {
         return {
@@ -320,6 +339,7 @@ function evaluateAsk(tab, model, messages, id) {
           duration: "66"
         }
       };
+      const fetchBegan = performance.now();
       const response = await fetch("/duckchat/v1/chat", {
         method: "POST",
         headers: {
@@ -331,8 +351,14 @@ function evaluateAsk(tab, model, messages, id) {
         },
         body: JSON.stringify(body)
       });
+      mark("headers", fetchBegan);
       if (!response.ok || response.body === null) {
-        return { status: response.status, body: await response.text().catch(() => ""), error: "" };
+        return {
+          status: response.status,
+          body: await response.text().catch(() => ""),
+          error: "",
+          timing
+        };
       }
       // duck.ai answers as an event stream, so it is read as it arrives. Frames
       // are batched by size or by time, because one round trip per token would
@@ -341,6 +367,7 @@ function evaluateAsk(tab, model, messages, id) {
       const decoder = new TextDecoder();
       let carry = "";
       let pending = "";
+      let firstBatched = false;
       let lastFlush = Date.now();
       const flush = async () => {
         if (pending === "") {
@@ -357,10 +384,15 @@ function evaluateAsk(tab, model, messages, id) {
         await window.__duckLine(id, batch);
       };
       try {
+        let firstRead = true;
         for (;;) {
           const { value, done } = await reader.read();
           if (done) {
             break;
+          }
+          if (firstRead) {
+            firstRead = false;
+            mark("firstByte", fetchBegan);
           }
           carry += decoder.decode(value, { stream: true });
           const lines = carry.split("\n");
@@ -371,7 +403,16 @@ function evaluateAsk(tab, model, messages, id) {
               pending += `${frame[1]}\n`;
             }
           }
-          if (pending.length >= 96 || (pending !== "" && Date.now() - lastFlush >= 90)) {
+          // The first batch leaves at once, so the reader sees the first token
+          // without waiting for the size or time floor that later batches use.
+          if (
+            firstBatched === false ||
+            pending.length >= 96 ||
+            (pending !== "" && Date.now() - lastFlush >= 90)
+          ) {
+            if (pending !== "") {
+              firstBatched = true;
+            }
             await flush();
           }
         }
@@ -383,7 +424,8 @@ function evaluateAsk(tab, model, messages, id) {
       } finally {
         reader.releaseLock?.();
       }
-      return { status: response.status, body: "", error: "" };
+      mark("body", fetchBegan);
+      return { status: response.status, body: "", error: "", timing };
     },
     { model, messages, body: CHAT_BODY(model, normalizeMessages(messages)), origin: ORIGIN, id }
   );
@@ -763,6 +805,8 @@ const server = createServer(async (request, response) => {
     batches: 0,
     frames: 0,
     sample: [],
+    queueMs: 0,
+    timing: null,
     emit(delta) {
       if (!wantsStream || delta === "") {
         return;
@@ -786,12 +830,14 @@ const server = createServer(async (request, response) => {
 
   // One tab means one conversation at a time; a second request waits its turn
   // instead of racing the first one's challenge.
+  const enqueuedAt = Date.now();
   const result = await new Promise((resolve) => {
     queue = queue.then(async () => {
       const wait = Math.max(0, lastCallAt + MIN_GAP_MS - Date.now());
       if (wait > 0) {
         await new Promise((done) => setTimeout(done, wait));
       }
+      state.queueMs = Date.now() - enqueuedAt;
       lastCallAt = Date.now();
       try {
         resolve(await ask(model, messages, state));
@@ -835,6 +881,8 @@ const server = createServer(async (request, response) => {
     frames: state.frames,
     chars: answer.text.length,
     ms: Date.now() - startedAt,
+    queueMs: state.queueMs,
+    timing: state.timing,
     error: answer.text === "" ? duckError : "",
     // A 200 with no text is the one case that cannot be read from the summary.
     // The raw frames name the UI component that carried the answer, but they
