@@ -132,6 +132,8 @@ const bootedAt = Date.now();
  * to the request that owns them.
  */
 const streams = new Map();
+/** The last finished call, for `/health`: how much arrived and how it ended. */
+let lastCall = null;
 
 /** One browser, one tab, one request at a time: the tab is the session. */
 async function ensurePage() {
@@ -163,8 +165,10 @@ async function ensurePage() {
     if (stream === undefined) {
       return;
     }
+    stream.batches += 1;
     for (const line of String(batch).split("\n")) {
       if (line !== "") {
+        stream.frames += 1;
         stream.emit(consumeFrame(stream.answer, line));
       }
     }
@@ -206,7 +210,12 @@ async function ensurePage() {
 async function ask(model, messages, state) {
   const id = `call-${++callSeq}`;
   if (state !== undefined) {
-    streams.set(id, { answer: state.answer, emit: (delta) => state.emit(delta) });
+    streams.set(id, {
+      answer: state.answer,
+      emit: (delta) => state.emit(delta),
+      batches: 0,
+      frames: 0
+    });
   }
   try {
     let result = null;
@@ -258,6 +267,11 @@ async function ask(model, messages, state) {
     }
     return result ?? { status: 0, body: "", error: "duck.ai page never settled" };
   } finally {
+    const stream = streams.get(id);
+    if (state !== undefined) {
+      state.batches = stream?.batches ?? 0;
+      state.frames = stream?.frames ?? 0;
+    }
     streams.delete(id);
   }
 }
@@ -627,6 +641,7 @@ const server = createServer(async (request, response) => {
       ok: true,
       browser: page !== null && !page.isClosed(),
       binding,
+      lastCall,
       egress: egressReport,
       modelGapMs: MIN_GAP_MS
     });
@@ -686,6 +701,7 @@ const server = createServer(async (request, response) => {
     send(response, 400, { error: "send at least one message" });
     return;
   }
+  const startedAt = Date.now();
   const model = MODELS.some((entry) => entry.id === parsed?.model) ? parsed.model : DEFAULT_MODEL;
   const wantsStream = parsed?.stream !== false;
 
@@ -697,6 +713,8 @@ const server = createServer(async (request, response) => {
   const state = {
     answer: createAnswer(),
     started: false,
+    batches: 0,
+    frames: 0,
     emit(delta) {
       if (!wantsStream || delta === "") {
         return;
@@ -761,6 +779,16 @@ const server = createServer(async (request, response) => {
             ? `duck.ai answered ${result.status}${result.body === "" ? "" : `: ${result.body.slice(0, 200)}`}`
             : result.error;
 
+  lastCall = {
+    at: new Date().toISOString(),
+    model,
+    status: result.status,
+    batches: state.batches,
+    frames: state.frames,
+    chars: answer.text.length,
+    ms: Date.now() - startedAt,
+    error: answer.text === "" ? duckError : ""
+  };
   if (answer.text === "") {
     const status = gated ? 429 : 502;
     response.setHeader(
