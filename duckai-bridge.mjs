@@ -62,6 +62,12 @@ const PROXY_RAW = process.env.CHROMIUM_PROXY ?? "";
  * and a client sees the gate instead.
  */
 const FALLBACK = process.env.DUCKAI_FALLBACK !== "0";
+/**
+ * duck.ai's free tier gates a session that is used too fast, so the bridge
+ * leaves a gap between calls instead of firing them back to back. The queue is
+ * serial anyway; this only decides how soon the next one may start.
+ */
+const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "2500");
 const FALLBACK_URL = "https://text.pollinations.ai/openai";
 const FALLBACK_MODEL = "openai";
 const ORIGIN = "https://duck.ai";
@@ -116,6 +122,7 @@ function proxyOption() {
 let browser = null;
 let page = null;
 let queue = Promise.resolve();
+let lastCallAt = 0;
 
 /** One browser, one tab, one request at a time: the tab is the session. */
 async function ensurePage() {
@@ -169,7 +176,7 @@ async function ensurePage() {
  */
 async function ask(model, messages) {
   let result = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     const tab = await ensurePage();
     try {
       result = await evaluateAsk(tab, model, messages);
@@ -195,7 +202,7 @@ async function ask(model, messages) {
       `duckai-bridge: attempt ${attempt + 1} answered ${result.status}` +
         `${gated ? " (gate)" : ""}${result.body === "" ? "" : `: ${result.body.slice(0, 160)}`}`
     );
-    if (attempt === 2) {
+    if (attempt === 1) {
       return result;
     }
     // Reload rather than relaunch: the profile is persistent, so a fresh
@@ -205,7 +212,7 @@ async function ask(model, messages) {
       browser = null;
       page = null;
     });
-    await new Promise((resolve) => setTimeout(resolve, result.status === 429 ? 8_000 : 2_000));
+    await new Promise((resolve) => setTimeout(resolve, result.status === 429 ? 4_000 : 1_500));
   }
   return result ?? { status: 0, body: "", error: "duck.ai page never settled" };
 }
@@ -398,7 +405,18 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
 
   if (url.pathname === "/health") {
-    send(response, 200, { ok: true, browser: page !== null && !page.isClosed() });
+    const probe = url.searchParams.get("fallback") === "1";
+    const fallback = probe
+      ? await askFallback([{ role: "user", content: "ok" }], AbortSignal.timeout(20_000))
+          .then((result) => ({ ok: result.ok, status: result.ok ? 200 : result.status }))
+          .catch((error) => ({ ok: false, status: 0, detail: String(error) }))
+      : undefined;
+    send(response, 200, {
+      ok: true,
+      browser: page !== null && !page.isClosed(),
+      fallback,
+      modelGapMs: MIN_GAP_MS
+    });
     return;
   }
 
@@ -462,6 +480,11 @@ const server = createServer(async (request, response) => {
   // instead of racing the first one's challenge.
   const result = await new Promise((resolve) => {
     queue = queue.then(async () => {
+      const wait = Math.max(0, lastCallAt + MIN_GAP_MS - Date.now());
+      if (wait > 0) {
+        await new Promise((done) => setTimeout(done, wait));
+      }
+      lastCallAt = Date.now();
       try {
         resolve(await ask(model, messages));
       } catch (error) {
@@ -493,11 +516,13 @@ const server = createServer(async (request, response) => {
     console.log(`duckai-bridge: falling back to Pollinations (${duckError})`);
     const fallback = await askFallback(messages).catch((error) => {
       console.log(`duckai-bridge: fallback failed: ${String(error)}`);
-      return { ok: false, status: 0 };
+      return { ok: false, status: 0, detail: String(error) };
     });
     if (fallback.ok) {
       text = fallback.text;
       source = "pollinations";
+    } else {
+      console.log(`duckai-bridge: fallback answered nothing (${fallback.status})`);
     }
   }
   if (text === "") {
@@ -507,10 +532,9 @@ const server = createServer(async (request, response) => {
       "30"
     );
     send(response, status, {
-      error:
-        gated
-          ? "duck.ai held this request at its human gate. Try again in a minute; the free fallback is off."
-          : duckError
+      error: gated
+        ? "duck.ai held this request at its human gate. Try again in a minute."
+        : duckError
     });
     return;
   }
