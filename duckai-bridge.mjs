@@ -516,11 +516,15 @@ const server = createServer(async (request, response) => {
       // otherwise. Read from the page so it reflects the browser's own network.
       egressReport = await (async () => {
         try {
-          const tab = await ensurePage();
+          await ensurePage();
+          // A blank page, because duck.ai's CSP blocks a cross-origin fetch.
+          const tab = await browser.newPage();
+          await tab.goto("about:blank");
           const trace = await tab.evaluate(async () => {
             const response = await fetch("https://api.ipify.org?format=json");
             return response.text();
           });
+          await tab.close().catch(() => undefined);
           const parsed = JSON.parse(trace);
           return {
             ip: typeof parsed?.ip === "string" ? parsed.ip : "",
