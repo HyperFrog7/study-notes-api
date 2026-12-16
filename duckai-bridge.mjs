@@ -29,6 +29,7 @@
 
 import { createServer } from "node:http";
 import { existsSync, mkdirSync } from "node:fs";
+import { lookup } from "node:dns/promises";
 
 // The bridge is imported by the repo (where @playwright/test is installed) and
 // by the container (where playwright is), so neither name is required.
@@ -297,7 +298,9 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === "GET" && url.pathname === "/diag") {
-    const results = {};
+    const results = {
+      dns: await lookup("duck.ai", { all: true }).catch((error) => String(error))
+    };
     for (const target of [
       "https://duck.ai/",
       "https://duckduckgo.com/",
@@ -315,7 +318,12 @@ const server = createServer(async (request, response) => {
           location: r.headers.get("location")
         };
       } catch (error) {
-        results[target] = { error: String(error), ms: Date.now() - started };
+        const cause = error?.cause;
+        results[target] = {
+          error: String(error),
+          cause: cause ? `${String(cause)} code=${cause.code} errno=${cause.errno} syscall=${cause.syscall}` : null,
+          ms: Date.now() - started
+        };
       }
     }
     send(response, 200, results);
