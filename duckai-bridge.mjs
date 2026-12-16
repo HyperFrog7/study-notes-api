@@ -507,7 +507,32 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
 
   if (url.pathname === "/health") {
+    const egress = url.searchParams.get("egress") === "1";
     const probe = url.searchParams.get("fallback") === "1";
+    let egressReport;
+    if (egress) {
+      // Which address the browser really leaves from: Cloudflare's trace names
+      // the WARP exit when CHROMIUM_PROXY is the tunnel, and a direct egress
+      // otherwise. Read from the page so it reflects the browser's own network.
+      egressReport = await (async () => {
+        try {
+          const tab = await ensurePage();
+          const trace = await tab.evaluate(async () => {
+            const response = await fetch("https://www.cloudflare.com/cdn-cgi/trace");
+            return response.text();
+          });
+          const fields = Object.fromEntries(
+            trace
+              .split("\n")
+              .map((line) => line.split("="))
+              .filter((pair) => pair.length === 2)
+          );
+          return { ip: fields.ip ?? "", warp: fields.warp ?? "", loc: fields.loc ?? "" };
+        } catch (error) {
+          return { error: String(error) };
+        }
+      })();
+    }
     const fallback = probe
       ? await askFallback([{ role: "user", content: "ok" }], AbortSignal.timeout(20_000))
           .then((result) => ({ ok: result.ok, status: result.ok ? 200 : result.status }))
@@ -517,6 +542,7 @@ const server = createServer(async (request, response) => {
       ok: true,
       browser: page !== null && !page.isClosed(),
       fallback,
+      egress: egressReport,
       modelGapMs: MIN_GAP_MS
     });
     return;
