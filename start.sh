@@ -40,5 +40,11 @@ if [ "$use_warp" = "1" ]; then
   fi
 fi
 
+# duck.ai answers headless Chromium with a human captcha. A headed browser on
+# Xvfb answers normally, and the display costs one small process.
+Xvfb :99 -screen 0 1280x900x24 -nolisten tcp > /tmp/xvfb.log 2>&1 &
+export DISPLAY=:99
+sleep 1
+
 echo "study-notes-api: CHROMIUM_PROXY=${CHROMIUM_PROXY:-<none>}"
-exec node /app/duckai-bridge.mjs --headless
+exec node /app/duckai-bridge.mjs

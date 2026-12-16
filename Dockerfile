@@ -4,8 +4,10 @@ WORKDIR /app
 
 # usque gives the container a free Cloudflare WARP egress over SOCKS5. Render's
 # own ranges are dropped by DuckDuckGo at TCP, while WARP's exit reaches it.
+# Xvfb lets Chromium run headed, because DuckDuckGo serves a human captcha to
+# headless Chromium even from a normal address.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+  && apt-get install -y --no-install-recommends ca-certificates curl unzip xvfb \
   && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL -o /tmp/usque.zip \
       https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip \
