@@ -330,9 +330,12 @@ function evaluateAsk(tab, model, messages, id) {
         const batch = pending;
         pending = "";
         lastFlush = Date.now();
-        if (typeof window.__duckLine === "function") {
-          await window.__duckLine(id, batch);
+        // A missing binding means the host never installed the channel, and
+        // dropping frames silently would look like an empty answer.
+        if (typeof window.__duckLine !== "function") {
+          throw new Error("the stream channel is not installed");
         }
+        await window.__duckLine(id, batch);
       };
       try {
         for (;;) {
@@ -612,9 +615,18 @@ const server = createServer(async (request, response) => {
         }
       })();
     }
+    // The stream channel only exists while a page does, so the check is the
+    // page's own answer rather than a guess.
+    const binding =
+      page !== null && !page.isClosed()
+        ? await page
+            .evaluate(() => typeof window.__duckLine)
+            .catch(() => "unreadable")
+        : "no page";
     send(response, 200, {
       ok: true,
       browser: page !== null && !page.isClosed(),
+      binding,
       egress: egressReport,
       modelGapMs: MIN_GAP_MS
     });
