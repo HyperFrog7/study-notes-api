@@ -54,8 +54,21 @@ const TOKEN = process.env.BRIDGE_TOKEN ?? "";
  * proxy that can.
  */
 const PROXY_RAW = process.env.CHROMIUM_PROXY ?? "";
+/**
+ * duck.ai now answers a rate-limited session with a Turnstile gate message
+ * instead of an answer. When the gate cannot be cleared, the same request can
+ * still be answered by Pollinations (free, keyless, same model family) so a
+ * client gets a reply rather than a wall. `DUCKAI_FALLBACK=0` turns that off
+ * and a client sees the gate instead.
+ */
+const FALLBACK = process.env.DUCKAI_FALLBACK !== "0";
+const FALLBACK_URL = "https://text.pollinations.ai/openai";
+const FALLBACK_MODEL = "openai";
 const ORIGIN = "https://duck.ai";
 const DEFAULT_MODEL = "gpt-6-luna";
+
+/** duck.ai's anti-bot gate names Turnstile when a session is used up. */
+const HUMAN_GATE = /turnstile|captcha|verify (?:that )?you are (?:a )?human|not a robot/i;
 
 /**
  * The models duck.ai serves on its free tier, read from
@@ -155,14 +168,15 @@ async function ensurePage() {
  * implementation instead of trusting the app to expose one.
  */
 async function ask(model, messages) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  let result = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     const tab = await ensurePage();
     try {
-      return await evaluateAsk(tab, model, messages);
+      result = await evaluateAsk(tab, model, messages);
     } catch (error) {
       const message = String(error);
       console.log(`duckai-bridge: evaluate failed: ${message}`);
-      if (attempt === 0 && /Execution context was destroyed|Target closed|navigation/i.test(message)) {
+      if (/Execution context was destroyed|Target closed|navigation/i.test(message)) {
         await browser?.close().catch(() => undefined);
         browser = null;
         page = null;
@@ -170,8 +184,30 @@ async function ask(model, messages) {
       }
       throw error;
     }
+    // A missing challenge or a gate is the session, not the request: a fresh
+    // document (and its cookie jar) is the only thing that clears it, and a
+    // rate-limited address needs a little time before it answers again.
+    const gated = HUMAN_GATE.test(result.body) || result.error === "no challenge";
+    if (result.status === 200 && !gated) {
+      return result;
+    }
+    console.log(
+      `duckai-bridge: attempt ${attempt + 1} answered ${result.status}` +
+        `${gated ? " (gate)" : ""}${result.body === "" ? "" : `: ${result.body.slice(0, 160)}`}`
+    );
+    if (attempt === 2) {
+      return result;
+    }
+    // Reload rather than relaunch: the profile is persistent, so a fresh
+    // browser would carry the same cookies and cost another slow boot.
+    await page?.reload({ waitUntil: "domcontentloaded", timeout: 180_000 }).catch(() => {
+      browser?.close().catch(() => undefined);
+      browser = null;
+      page = null;
+    });
+    await new Promise((resolve) => setTimeout(resolve, result.status === 429 ? 8_000 : 2_000));
   }
-  throw new Error("duck.ai page never settled");
+  return result ?? { status: 0, body: "", error: "duck.ai page never settled" };
 }
 
 function evaluateAsk(tab, model, messages) {
@@ -190,7 +226,11 @@ function evaluateAsk(tab, model, messages) {
       });
       const challenge = status.headers.get("x-vqd-hash-1");
       if (status.status !== 200 || challenge === null) {
-        return { status: status.status, body: "", error: "no challenge" };
+        return {
+          status: status.status,
+          body: await status.text().catch(() => ""),
+          error: "no challenge"
+        };
       }
       let out;
       try {
@@ -215,7 +255,6 @@ function evaluateAsk(tab, model, messages) {
           "content-type": "application/json",
           accept: "text/event-stream",
           "x-vqd-hash-1": btoa(JSON.stringify(jsa)),
-          "x-duckai-continuation": "resubmit-context",
           "x-duckai-tool-approval": "web-search",
           "x-duckai-consent-purposes": "user-location,image-generation,web-search"
         },
@@ -266,9 +305,14 @@ function normalizeMessages(messages) {
   return turns;
 }
 
-/** duck.ai streams `data: {"message":"…"}` frames; join the deltas. */
+/**
+ * duck.ai streams `data: {"message":"…"}` frames; join the deltas. An error
+ * frame also carries a `message`, and a gate puts its refusal there, so a frame
+ * whose action is `error` is a failure and never part of the answer.
+ */
 function readAnswer(body) {
   let text = "";
+  let error = "";
   for (const line of body.split("\n")) {
     if (!line.startsWith("data: ")) {
       continue;
@@ -279,14 +323,47 @@ function readAnswer(body) {
     }
     try {
       const event = JSON.parse(payload);
-      if (typeof event.message === "string") {
+      if (event !== null && typeof event === "object" && event.action === "error") {
+        if (typeof event.message === "string" && event.message.trim() !== "") {
+          error = event.message;
+        } else if (typeof event.type === "string") {
+          error = `duck.ai refused the request (${event.type})`;
+        }
+        continue;
+      }
+      if (typeof event?.message === "string") {
         text += event.message;
+      } else if (typeof event?.answer === "string" && event?.action === "success") {
+        text += event.answer;
       }
     } catch {
       // A frame the parser cannot read is not an answer; the next one may be.
     }
   }
-  return text;
+  return { text, error };
+}
+
+/** The free fallback, so a used-up duck.ai session is not a wall. */
+async function askFallback(messages, signal) {
+  const response = await fetch(FALLBACK_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: FALLBACK_MODEL,
+      messages: normalizeMessages(messages),
+      stream: false,
+      referrer: "drift"
+    }),
+    signal
+  });
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+  const payload = await response.json().catch(() => null);
+  const text = payload?.choices?.[0]?.message?.content;
+  return typeof text === "string" && text.trim() !== ""
+    ? { ok: true, text: text.trim() }
+    : { ok: false, status: 502 };
 }
 
 function send(response, status, payload) {
@@ -393,24 +470,52 @@ const server = createServer(async (request, response) => {
     });
   });
 
-  if (result.status === 418) {
-    send(response, 429, {
-      error:
-        "duck.ai wants a human. Solve the captcha in the bridge window, then send the request again."
-    });
-    return;
-  }
-  if (result.status !== 200) {
-    send(response, 502, {
-      error: result.error === "" ? `duck.ai answered ${result.status}` : result.error
-    });
-    return;
-  }
+  const gated =
+    result.status === 418 ||
+    result.status === 429 ||
+    HUMAN_GATE.test(result.body) ||
+    result.error === "no challenge";
+  const answer = result.status === 200 ? readAnswer(result.body) : { text: "", error: "" };
+  const duckError =
+    answer.text !== ""
+      ? ""
+      : answer.error !== ""
+        ? answer.error
+        : gated
+          ? "duck.ai held this request at its human gate"
+          : result.error === ""
+            ? `duck.ai answered ${result.status}`
+            : result.error;
 
-  const text = readAnswer(result.body);
+  let text = answer.text;
+  let source = "duck.ai";
+  if (text === "" && FALLBACK && messages.length > 0) {
+    console.log(`duckai-bridge: falling back to Pollinations (${duckError})`);
+    const fallback = await askFallback(messages).catch((error) => {
+      console.log(`duckai-bridge: fallback failed: ${String(error)}`);
+      return { ok: false, status: 0 };
+    });
+    if (fallback.ok) {
+      text = fallback.text;
+      source = "pollinations";
+    }
+  }
   if (text === "") {
-    send(response, 502, { error: "duck.ai sent no text" });
+    const status = gated ? 429 : 502;
+    response.setHeader(
+      "retry-after",
+      "30"
+    );
+    send(response, status, {
+      error:
+        gated
+          ? "duck.ai held this request at its human gate. Try again in a minute; the free fallback is off."
+          : duckError
+    });
     return;
+  }
+  if (source !== "duck.ai") {
+    response.setHeader("x-duckai-fallback", source);
   }
 
   if (!wantsStream) {
