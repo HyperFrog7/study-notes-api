@@ -57,9 +57,17 @@ const PROXY_RAW = process.env.CHROMIUM_PROXY ?? "";
 /**
  * duck.ai's free tier gates a session that is used too fast, so the bridge
  * leaves a gap between calls instead of firing them back to back. The queue is
- * serial anyway; this only decides how soon the next one may start.
+ * serial anyway; this only decides how soon the next one may start. A long gap
+ * is felt as a slow reply (a follow-up sent right after an answer waits for it),
+ * so the floor is short and the gate still gets its retry.
  */
-const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "2500");
+const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "800");
+/**
+ * Boot the browser at start instead of on the first request. A free instance has
+ * 0.1 CPU, so loading duck.ai takes thirty seconds: fine behind a keepalive,
+ * painful as the first thing a reader waits on. `DUCKAI_WARM=0` turns it off.
+ */
+const WARM = process.env.DUCKAI_WARM !== "0";
 /** Logs the raw stream so a tool call or an image frame can be inspected. */
 const DEBUG = process.env.DUCKAI_DEBUG === "1";
 const ORIGIN = "https://duck.ai";
@@ -935,6 +943,13 @@ const server = createServer(async (request, response) => {
 server.listen(PORT, HOST, () => {
   console.log(`duckai-bridge: http://${HOST}:${PORT}/v1/chat/completions`);
   console.log(`duckai-bridge: models ${MODELS.map((model) => model.id).join(", ")}`);
+  if (WARM) {
+    // Booting here rather than inside the first request is the difference
+    // between a first answer that waits thirty seconds and one that streams.
+    ensurePage().catch((error) => {
+      console.log(`duckai-bridge: warm-up failed: ${String(error)}`);
+    });
+  }
 });
 
 async function shutdown() {
