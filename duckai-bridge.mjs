@@ -468,9 +468,41 @@ function partialTagStart(text) {
   return -1;
 }
 
+/** The channels duck.ai renders in a writing block instead of plain prose. */
+const WRITING_CHANNELS = ["email", "sms", "messaging_app", "team_chat", "social_post", "dm"];
+
 /** The answer as it accumulates, frame by frame. */
 function createAnswer() {
-  return { text: "", error: "", images: [], carry: "" };
+  return { text: "", error: "", images: [], carry: "", block: "" };
+}
+
+/**
+ * A writing block is duck.ai's own component for a piece of prose (a post, a
+ * message, an email). Its `content` grows as it is written, so the part the
+ * client has not seen is the delta; a rewrite is sent whole after a break,
+ * because a stream cannot take text back.
+ */
+function consumeWritingBlock(answer, data) {
+  const status = data.status;
+  const channel = typeof data.channel === "string" ? data.channel : "";
+  const content = typeof data.content === "string" ? data.content : "";
+  const subject = typeof data.subject === "string" ? data.subject.trim() : "";
+  if (status !== "rendered" || !WRITING_CHANNELS.includes(channel) || content === "") {
+    return "";
+  }
+  const block = subject === "" ? content : `${subject}\n\n${content}`;
+  if (block === answer.block) {
+    return "";
+  }
+  let delta;
+  if (block.startsWith(answer.block)) {
+    delta = block.slice(answer.block.length);
+  } else {
+    delta = `${answer.text === "" ? "" : "\n\n"}${block}`;
+  }
+  answer.block = block;
+  answer.text += delta;
+  return delta;
 }
 
 /**
@@ -519,6 +551,13 @@ function consumeFrame(answer, payload) {
           : answer.images[answer.images.length - 1];
       target.src = `data:${mime};base64,${data.b64Image}`;
     }
+  }
+  if (
+    event?.name === "writing-block" &&
+    typeof event?.data === "object" &&
+    event.data !== null
+  ) {
+    return consumeWritingBlock(answer, event.data);
   }
   let delta = "";
   if (typeof event?.message === "string") {
