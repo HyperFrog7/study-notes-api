@@ -996,7 +996,9 @@ function readOpencodeCliAuth() {
           const parsed = JSON.parse(stdout);
           const entries = Array.isArray(parsed) ? parsed : [];
           const entry =
-            entries.find((item) => item && item.integrationID === "opencode") ?? entries[0] ?? null;
+            entries.find(
+              (item) => item && (item.integrationID === "opencode" || item.id === "opencode")
+            ) ?? null;
           const value = entry && entry.value;
           if (value && typeof value.access === "string" && value.access !== "") {
             resolve({
@@ -1260,9 +1262,6 @@ async function handleOpencodeRequest(modelEntry, messages, parsed, response, wan
   }
   if (response.writableEnded || response.destroyed) {
     return;
-  }
-  if (reasoning !== "" && !tools.reasoning) {
-    // Nothing to do: reasoning deltas were already skipped when reasoning is off.
   }
   if (answer === "" && reasoning === "") {
     response.end();
