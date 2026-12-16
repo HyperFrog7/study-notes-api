@@ -108,7 +108,9 @@ const CHAT_BODY = (model, messages, tools) => ({
   canUploadFiles: true,
   canUseApproxLocation: false,
   canShowQuestionCards: true,
-  reasoningEffort: "none",
+  // duck.ai's own free tier accepts "low" or "none" here; anything else is a
+  // 400. Reasoning mode is off unless the caller asked for it.
+  reasoningEffort: tools.reasoning ? "low" : "none",
   replySuggestionsVersion: 1,
   canShowGreeting: false
 });
@@ -193,6 +195,10 @@ async function ensurePage() {
         if (stream.sample.length < 12) {
           stream.sample.push(line.slice(0, 160));
         }
+        const reasoning = consumeReasoning(stream.answer, line);
+        if (reasoning !== "") {
+          stream.emitReasoning(reasoning);
+        }
         stream.emit(consumeFrame(stream.answer, line));
       }
     }
@@ -231,12 +237,13 @@ async function ensurePage() {
  * own bundle does the same thing, and doing it in this context keeps one
  * implementation instead of trusting the app to expose one.
  */
-async function ask(model, messages, state, tools = { image: true, web: true }) {
+async function ask(model, messages, state, tools = { image: true, web: true, reasoning: false }) {
   const id = `call-${++callSeq}`;
   if (state !== undefined) {
     streams.set(id, {
       answer: state.answer,
       emit: (delta) => state.emit(delta),
+      emitReasoning: (delta) => state.emitReasoning(delta),
       batches: 0,
       frames: 0,
       sample: []
@@ -467,11 +474,12 @@ function evaluateAsk(tab, model, messages, id, tools) {
 function chatTools(body) {
   const sent = body?.tools;
   if (typeof sent !== "object" || sent === null) {
-    return { image: true, web: true };
+    return { image: true, web: true, reasoning: false };
   }
   return {
     image: sent.image !== false,
-    web: sent.web !== false
+    web: sent.web !== false,
+    reasoning: sent.reasoning === true
   };
 }
 
@@ -633,6 +641,8 @@ function createAnswer() {
     sourceUrls: [],
     /** What the caller says this assistant is, for the identity rewrite. */
     identity: null,
+    /** The model's own thinking, when reasoning mode is on. */
+    reasoning: "",
   };
 }
 
@@ -667,6 +677,33 @@ function consumeWritingBlock(answer, data) {
   answer.block = block;
   answer.text += delta;
   return delta;
+}
+
+/**
+ * duck.ai's reasoning frames are their own role and state:
+ * `{"role":"reasoning","state":"text-delta","text":"..."}`. They are kept apart
+ * from the answer and forwarded only when reasoning mode is on.
+ */
+function consumeReasoning(answer, payload) {
+  const trimmed = payload.trim();
+  if (trimmed === "" || trimmed === "[DONE]") {
+    return "";
+  }
+  let event;
+  try {
+    event = JSON.parse(trimmed);
+  } catch {
+    return "";
+  }
+  if (event?.role !== "reasoning" || event.state !== "text-delta") {
+    return "";
+  }
+  const text = typeof event.text === "string" ? event.text : "";
+  if (text === "") {
+    return "";
+  }
+  answer.reasoning += text;
+  return text;
 }
 
 /**
@@ -825,7 +862,8 @@ function finishAnswer(answer) {
     text,
     error: answer.error,
     extra: text.slice(base.length),
-    sources: finishSources(answer)
+    sources: finishSources(answer),
+    reasoning: answer.reasoning
   };
 }
 
@@ -837,7 +875,9 @@ function readAnswer(body, identity = null) {
     if (!line.startsWith("data:")) {
       continue;
     }
-    consumeFrame(answer, line.replace(/^data:\s?/, ""));
+    const payload = line.replace(/^data:\s?/, "");
+    consumeReasoning(answer, payload);
+    consumeFrame(answer, payload);
   }
   return finishAnswer(answer);
 }
@@ -849,6 +889,16 @@ function sseChunk(text, model) {
     object: "chat.completion.chunk",
     model,
     choices: [{ index: 0, delta: { content: text } }]
+  })}\n\n`;
+}
+
+/** One reasoning delta in the client's chunk shape, ahead of the answer. */
+function sseReasoning(reasoning, model) {
+  return `data: ${JSON.stringify({
+    id: "duckai-bridge",
+    object: "chat.completion.chunk",
+    model,
+    choices: [{ index: 0, delta: { reasoning } }]
   })}\n\n`;
 }
 
@@ -1009,11 +1059,23 @@ const server = createServer(async (request, response) => {
   const state = {
     answer: createAnswer(),
     started: false,
+    reasoningSent: false,
     batches: 0,
     frames: 0,
     sample: [],
     queueMs: 0,
     timing: null,
+    open() {
+      if (this.started) {
+        return;
+      }
+      this.started = true;
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        "access-control-allow-origin": "*"
+      });
+    },
     emit(delta) {
       if (!wantsStream || delta === "") {
         return;
@@ -1023,15 +1085,19 @@ const server = createServer(async (request, response) => {
       if (response.writableEnded || response.destroyed) {
         return;
       }
-      if (!this.started) {
-        this.started = true;
-        response.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-store",
-          "access-control-allow-origin": "*"
-        });
-      }
+      this.open();
       response.write(sseChunk(delta, model));
+    },
+    emitReasoning(reasoning) {
+      if (!wantsStream || reasoning === "") {
+        return;
+      }
+      if (response.writableEnded || response.destroyed) {
+        return;
+      }
+      this.open();
+      this.reasoningSent = true;
+      response.write(sseReasoning(reasoning, model));
     }
   };
 
@@ -1127,7 +1193,11 @@ const server = createServer(async (request, response) => {
       choices: [
         {
           index: 0,
-          message: { role: "assistant", content: answer.text },
+          message: {
+            role: "assistant",
+            content: answer.text,
+            ...(answer.reasoning === "" ? {} : { reasoning: answer.reasoning })
+          },
           finish_reason: "stop"
         }
       ]
@@ -1147,6 +1217,12 @@ const server = createServer(async (request, response) => {
   }
   if (response.writableEnded || response.destroyed) {
     return;
+  }
+  // A buffered body was parsed after the fact, so its reasoning was never
+  // forwarded live. Send it once ahead of the answer.
+  if (!state.reasoningSent && typeof answer.reasoning === "string" && answer.reasoning !== "") {
+    state.reasoningSent = true;
+    response.write(sseReasoning(answer.reasoning, model));
   }
   if (answer.extra !== "") {
     response.write(sseChunk(answer.extra, model));
