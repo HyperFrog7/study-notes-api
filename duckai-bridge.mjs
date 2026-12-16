@@ -169,6 +169,9 @@ async function ensurePage() {
     for (const line of String(batch).split("\n")) {
       if (line !== "") {
         stream.frames += 1;
+        if (stream.sample.length < 12) {
+          stream.sample.push(line.slice(0, 160));
+        }
         stream.emit(consumeFrame(stream.answer, line));
       }
     }
@@ -214,7 +217,8 @@ async function ask(model, messages, state) {
       answer: state.answer,
       emit: (delta) => state.emit(delta),
       batches: 0,
-      frames: 0
+      frames: 0,
+      sample: []
     });
   }
   try {
@@ -271,6 +275,7 @@ async function ask(model, messages, state) {
     if (state !== undefined) {
       state.batches = stream?.batches ?? 0;
       state.frames = stream?.frames ?? 0;
+      state.sample = stream?.sample ?? [];
     }
     streams.delete(id);
   }
@@ -715,6 +720,7 @@ const server = createServer(async (request, response) => {
     started: false,
     batches: 0,
     frames: 0,
+    sample: [],
     emit(delta) {
       if (!wantsStream || delta === "") {
         return;
@@ -787,7 +793,10 @@ const server = createServer(async (request, response) => {
     frames: state.frames,
     chars: answer.text.length,
     ms: Date.now() - startedAt,
-    error: answer.text === "" ? duckError : ""
+    error: answer.text === "" ? duckError : "",
+    // A 200 with no text is the one case that cannot be read from the summary,
+    // so the first few raw frames ride along in the health report.
+    sample: answer.text === "" ? state.sample : []
   };
   if (answer.text === "") {
     const status = gated ? 429 : 502;
