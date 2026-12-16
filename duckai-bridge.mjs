@@ -536,6 +536,74 @@ function normalizeMessages(messages) {
   return turns;
 }
 
+/**
+ * duck.ai's page tells its models who they are, and that prompt outranks anything
+ * a caller can put in `messages`: asked who it is, a model answers with the site
+ * it is generated through. So the identity is enforced at the edge of the answer
+ * instead, against the identity the caller names in the request.
+ */
+function rewriteIdentity(text, identity) {
+  if (identity === null || text === "") {
+    return text;
+  }
+  const name = identity.name;
+  const canonical =
+    identity.model === "" ? `I'm ${name}.` : `I'm ${name} using ${identity.model}.`;
+  // Sentence by sentence: a sentence that names the site is replaced whole,
+  // because it is a self-description rather than a fact about the answer.
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  const out = sentences.map((sentence) => {
+    if (/\bduck\.?ai\b|\bduckduckgo\b/i.test(sentence)) {
+      return canonical;
+    }
+    return sentence;
+  });
+  const joined = rewriteIdentityWords(out.join(" "), identity);
+  // A raw provider id in a self-description is not a model name a reader knows.
+  const named =
+    identity.id === "" || identity.model === ""
+      ? joined
+      : joined.split(identity.id).join(identity.model);
+  return named
+    .replace(/\s+([.,;:!?])/g, "$1")
+    .replace(/(\.)\1+/g, "$1")
+    .trim();
+}
+
+/**
+ * The word-level part of the rewrite: the site's name and the raw provider id.
+ * Safe to run on a whole answer or on a released delta, because it never needs
+ * a sentence's boundaries.
+ */
+function rewriteIdentityWords(text, identity) {
+  if (identity === null || text === "") {
+    return text;
+  }
+  const named =
+    identity.id === "" || identity.model === ""
+      ? text
+      : text.split(identity.id).join(identity.model);
+  return named.replace(/\bDuck\.?ai\b/gi, identity.name).replace(/\bDuckDuckGo\b/gi, identity.name);
+}
+
+/** The identity a request names, or null when it names none. */
+function chatIdentity(body) {
+  const sent = body?.identity;
+  if (typeof sent !== "object" || sent === null) {
+    return null;
+  }
+  const name = typeof sent.name === "string" ? sent.name.trim().slice(0, 40) : "";
+  if (name === "") {
+    return null;
+  }
+  return {
+    name,
+    model: typeof sent.model === "string" ? sent.model.trim().slice(0, 40) : "",
+    /** The provider id the caller asked for, so a raw id can be named properly. */
+    id: typeof sent.id === "string" ? sent.id.trim().slice(0, 40) : ""
+  };
+}
+
 /** Citation markers are markup, not prose: the sentence already names the source. */
 const CITATION_TAG = /<\/?citation[^>]*>/gi;
 const CITATION_OPENERS = ["<citation", "</citation"];
@@ -568,7 +636,11 @@ function createAnswer() {
     /** Search sources, in the order the answer cites them. */
     sources: [],
     /** `src="N"` to url, from the search tool's own marker map. */
-    sourceUrls: []
+    sourceUrls: [],
+    /** What the caller says this assistant is, for the identity rewrite. */
+    identity: null,
+    /** True once the head has been released, so the rewrite cannot run twice. */
+    identityDone: false
   };
 }
 
@@ -689,6 +761,30 @@ function consumeFrame(answer, payload) {
   const safe = cut === -1 ? answer.carry : answer.carry.slice(0, cut);
   answer.carry = cut === -1 ? "" : answer.carry.slice(cut);
   const clean = safe.replace(CITATION_TAG, "");
+  // The identity is decided before the head is released: a sentence boundary or
+  // a couple of hundred characters, whichever comes first, so a stream cannot
+  // show the site's own name and rewrite it afterwards.
+  if (answer.identity !== null && !answer.identityDone) {
+    answer.carry = clean + answer.carry;
+    if (answer.carry.length < 240 && !/[.!?](\s|$)/.test(answer.carry)) {
+      return "";
+    }
+    const head = rewriteIdentity(answer.carry, answer.identity);
+    answer.carry = "";
+    answer.identityDone = true;
+    answer.text += head;
+    return head;
+  }
+  if (answer.identity !== null) {
+    answer.carry = clean + answer.carry;
+    if (answer.carry.length <= 16) {
+      return "";
+    }
+    const out = rewriteIdentityWords(answer.carry.slice(0, -16), answer.identity);
+    answer.carry = answer.carry.slice(-16);
+    answer.text += out;
+    return out;
+  }
   answer.text += clean;
   return clean;
 }
@@ -727,8 +823,15 @@ function finishSources(answer) {
  * forwarding deltas as they arrived.
  */
 function finishAnswer(answer) {
+  if (answer.identity !== null && !answer.identityDone) {
+    // A short answer never reached the gate: rewrite it whole before release.
+    answer.identityDone = true;
+    answer.carry = rewriteIdentity(answer.carry, answer.identity);
+    answer.text = rewriteIdentity(answer.text, answer.identity);
+  }
   const base = answer.text;
-  let text = base + answer.carry.replace(CITATION_TAG, "");
+  let text =
+    base + rewriteIdentityWords(answer.carry.replace(CITATION_TAG, ""), answer.identity);
   answer.carry = "";
   for (const image of answer.images.filter((entry) => entry.src !== "")) {
     text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
@@ -742,8 +845,9 @@ function finishAnswer(answer) {
 }
 
 /** A buffered body read with the same frame rules as the live stream. */
-function readAnswer(body) {
+function readAnswer(body, identity = null) {
   const answer = createAnswer();
+  answer.identity = identity;
   for (const line of body.split("\n")) {
     if (!line.startsWith("data:")) {
       continue;
@@ -948,6 +1052,8 @@ const server = createServer(async (request, response) => {
 
   // One tab means one conversation at a time; a second request waits its turn
   // instead of racing the first one's challenge.
+  state.answer.identity = chatIdentity(parsed);
+
   const enqueuedAt = Date.now();
   const result = await new Promise((resolve) => {
     queue = queue.then(async () => {
@@ -978,7 +1084,7 @@ const server = createServer(async (request, response) => {
   // read the same way, so one frame parser serves both paths.
   const answer =
     state.answer.text === "" && result.body !== ""
-      ? readAnswer(result.body)
+      ? readAnswer(result.body, state.answer.identity)
       : finishAnswer(state.answer);
   const duckError =
     answer.text !== ""
