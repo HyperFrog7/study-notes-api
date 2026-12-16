@@ -20,7 +20,7 @@
 // Usage: pnpm duckai:bridge [--port 5188] [--host 127.0.0.1] [--profile <dir>]
 //        [--headless] [--chromium /path/to/chrome]
 //
-// Environment: PORT, HOST, BRIDGE_TOKEN, CHROMIUM_PATH, PROFILE_DIR.
+// Environment: PORT, HOST, BRIDGE_TOKEN, CHROMIUM_PATH, PROFILE_DIR, CHROMIUM_PROXY.
 //
 // A container runs it headless and publishes it:
 //   docker build -f scripts/duckai-bridge.Dockerfile -t duckai-bridge .
@@ -29,7 +29,6 @@
 
 import { createServer } from "node:http";
 import { existsSync, mkdirSync } from "node:fs";
-import { lookup } from "node:dns/promises";
 
 // The bridge is imported by the repo (where @playwright/test is installed) and
 // by the container (where playwright is), so neither name is required.
@@ -48,6 +47,13 @@ const HEADLESS = args.includes("--headless");
 const CHROMIUM = flag("chromium", process.env.CHROMIUM_PATH ?? "/usr/bin/chromium");
 /** When set, every API call must carry it. A public bridge is a free LLM. */
 const TOKEN = process.env.BRIDGE_TOKEN ?? "";
+/**
+ * Optional egress proxy for Chromium (`http://user:pass@host:port` or
+ * `socks5://host:port`). DuckDuckGo drops TCP from some cloud ranges, Render's
+ * included, so a host that cannot reach duck.ai can point the browser at a
+ * proxy that can.
+ */
+const PROXY_RAW = process.env.CHROMIUM_PROXY ?? "";
 const ORIGIN = "https://duck.ai";
 const DEFAULT_MODEL = "gpt-6-luna";
 
@@ -76,6 +82,24 @@ const CHAT_BODY = (model, messages) => ({
   canShowGreeting: false
 });
 
+function proxyOption() {
+  if (PROXY_RAW === "") {
+    return {};
+  }
+  try {
+    const url = new URL(PROXY_RAW);
+    const proxy = { server: `${url.protocol}//${url.host}` };
+    if (url.username !== "") {
+      proxy.username = decodeURIComponent(url.username);
+      proxy.password = decodeURIComponent(url.password);
+    }
+    return { proxy };
+  } catch {
+    console.log("duckai-bridge: CHROMIUM_PROXY is not a URL, ignoring it");
+    return {};
+  }
+}
+
 let browser = null;
 let page = null;
 let queue = Promise.resolve();
@@ -90,6 +114,7 @@ async function ensurePage() {
   browser = await chromium.launchPersistentContext(PROFILE, {
     headless: HEADLESS,
     ...(existsSync(CHROMIUM) ? { executablePath: CHROMIUM } : {}),
+    ...proxyOption(),
     viewport: { width: 1280, height: 900 },
     locale: "en-US",
     args: ["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"]
@@ -295,39 +320,6 @@ const server = createServer(async (request, response) => {
       send(response, 401, { error: "send the bridge token as Authorization: Bearer <token>" });
       return;
     }
-  }
-
-  if (request.method === "GET" && url.pathname === "/diag") {
-    const results = {
-      dns: await lookup("duck.ai", { all: true }).catch((error) => String(error))
-    };
-    for (const target of [
-      "https://duck.ai/",
-      "https://duckduckgo.com/",
-      "https://example.com/"
-    ]) {
-      const started = Date.now();
-      try {
-        const r = await fetch(target, {
-          redirect: "manual",
-          signal: AbortSignal.timeout(15000)
-        });
-        results[target] = {
-          status: r.status,
-          ms: Date.now() - started,
-          location: r.headers.get("location")
-        };
-      } catch (error) {
-        const cause = error?.cause;
-        results[target] = {
-          error: String(error),
-          cause: cause ? `${String(cause)} code=${cause.code} errno=${cause.errno} syscall=${cause.syscall}` : null,
-          ms: Date.now() - started
-        };
-      }
-    }
-    send(response, 200, results);
-    return;
   }
 
   if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") {
