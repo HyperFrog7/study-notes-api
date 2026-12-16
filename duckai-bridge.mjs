@@ -538,52 +538,35 @@ function normalizeMessages(messages) {
 
 /**
  * duck.ai's page tells its models who they are, and that prompt outranks anything
- * a caller can put in `messages`: asked who it is, a model answers with the site
- * it is generated through. So the identity is enforced at the edge of the answer
- * instead, against the identity the caller names in the request.
+ * a caller can put in `messages`, so the answer is corrected at the edge instead:
+ * a self-description that names the site is replaced with the caller's own name,
+ * and a raw provider id is named the way the picker names it.
  */
-function rewriteIdentity(text, identity) {
+function rewriteIdentity(text, identity, lead = true) {
   if (identity === null || text === "") {
     return text;
   }
   const name = identity.name;
   const canonical =
     identity.model === "" ? `I'm ${name}.` : `I'm ${name} using ${identity.model}.`;
-  // Sentence by sentence: a sentence that names the site is replaced whole,
-  // because it is a self-description rather than a fact about the answer.
   const sentences = text.split(/(?<=[.!?])\s+/);
-  const out = sentences.map((sentence, index) => {
+  const kept = sentences.map((sentence, index) => {
     if (/\bduck\.?ai\b|\bduckduckgo\b/i.test(sentence)) {
-      return canonical;
+      // The opening self-description becomes the caller's line; a later sentence
+      // that names the transport is describing the route, not the assistant.
+      return lead && index === 0 ? canonical : "";
     }
-    // A reply that opens by describing itself is the one place the name must
-    // be right, whatever the model chose to call itself.
-    if (
-      index === 0 &&
-      /^I(?:'m| am)\b/i.test(sentence) &&
-      !sentence.toLowerCase().includes(identity.name.toLowerCase())
-    ) {
-      return `${canonical} ${sentence}`;
+    // A model that opens by naming itself is answered the same way.
+    if (lead && index === 0 && /^I(?:'m| am)\b/i.test(sentence)) {
+      return canonical;
     }
     return sentence;
   });
-  const joined = rewriteIdentityWords(out.join(" "), identity);
-  // A raw provider id in a self-description is not a model name a reader knows.
-  const named =
-    identity.id === "" || identity.model === ""
-      ? joined
-      : joined.split(identity.id).join(identity.model);
-  return named
-    .replace(/\s+([.,;:!?])/g, "$1")
-    .replace(/(\.)\1+/g, "$1")
-    .trim();
+  const joined = rewriteIdentityWords(kept.filter((sentence) => sentence !== "").join(" "), identity);
+  return joined.replace(/\s+([.,;:!?])/g, "$1").trim();
 }
 
-/**
- * The word-level part of the rewrite: the site's name and the raw provider id.
- * Safe to run on a whole answer or on a released delta, because it never needs
- * a sentence's boundaries.
- */
+/** The name and the raw id, safe on a fragment: no sentence boundaries needed. */
 function rewriteIdentityWords(text, identity) {
   if (identity === null || text === "") {
     return text;
@@ -592,7 +575,9 @@ function rewriteIdentityWords(text, identity) {
     identity.id === "" || identity.model === ""
       ? text
       : text.split(identity.id).join(identity.model);
-  return named.replace(/\bDuck\.?ai\b/gi, identity.name).replace(/\bDuckDuckGo\b/gi, identity.name);
+  return named
+    .replace(/\bDuck\.?ai\b/gi, identity.name)
+    .replace(/\bDuckDuckGo\b/gi, identity.name);
 }
 
 /** The identity a request names, or null when it names none. */
@@ -648,8 +633,6 @@ function createAnswer() {
     sourceUrls: [],
     /** What the caller says this assistant is, for the identity rewrite. */
     identity: null,
-    /** True once the head has been released, so the rewrite cannot run twice. */
-    identityDone: false
   };
 }
 
@@ -770,29 +753,25 @@ function consumeFrame(answer, payload) {
   const safe = cut === -1 ? answer.carry : answer.carry.slice(0, cut);
   answer.carry = cut === -1 ? "" : answer.carry.slice(cut);
   const clean = safe.replace(CITATION_TAG, "");
-  // The identity is decided before the head is released: a sentence boundary or
-  // a couple of hundred characters, whichever comes first, so a stream cannot
-  // show the site's own name and rewrite it afterwards.
-  if (answer.identity !== null && !answer.identityDone) {
-    answer.carry = clean + answer.carry;
-    if (answer.carry.length < 240 && !/[.!?](\s|$)/.test(answer.carry)) {
-      return "";
-    }
-    const head = rewriteIdentity(answer.carry, answer.identity);
-    answer.carry = "";
-    answer.identityDone = true;
-    answer.text += head;
-    return head;
-  }
   if (answer.identity !== null) {
+    // Written a sentence at a time, so a sentence naming the site can be dropped
+    // rather than renamed. The first one leads with the caller's own line; a
+    // long stretch with no full stop is released anyway.
     answer.carry = clean + answer.carry;
-    if (answer.carry.length <= 16) {
+    const boundary = answer.carry.search(/[.!?](\s|$)(?![\s\S]*[.!?](\s|$))/);
+    if (answer.carry.length < 400 && boundary === -1) {
       return "";
     }
-    const out = rewriteIdentityWords(answer.carry.slice(0, -16), answer.identity);
-    answer.carry = answer.carry.slice(-16);
-    answer.text += out;
-    return out;
+    const cut = boundary === -1 ? answer.carry.length : boundary + 1;
+    const head = answer.carry.slice(0, cut);
+    answer.carry = answer.carry.slice(cut);
+    const out = rewriteIdentity(head, answer.identity, answer.text === "");
+    if (out === "") {
+      return "";
+    }
+    const spaced = `${out}${/[.!?]$/.test(out) ? " " : ""}`;
+    answer.text += spaced;
+    return spaced;
   }
   answer.text += clean;
   return clean;
@@ -832,15 +811,12 @@ function finishSources(answer) {
  * forwarding deltas as they arrived.
  */
 function finishAnswer(answer) {
-  if (answer.identity !== null && !answer.identityDone) {
-    // A short answer never reached the gate: rewrite it whole before release.
-    answer.identityDone = true;
-    answer.carry = rewriteIdentity(answer.carry, answer.identity);
-    answer.text = rewriteIdentity(answer.text, answer.identity);
-  }
   const base = answer.text;
+  // The held tail, then the sentence rules over the whole answer: a stream has
+  // already released its opening sentence, so only the tail is left to correct.
   let text =
-    base + rewriteIdentityWords(answer.carry.replace(CITATION_TAG, ""), answer.identity);
+    base +
+    rewriteIdentity(answer.carry.replace(CITATION_TAG, ""), answer.identity, base === "");
   answer.carry = "";
   for (const image of answer.images.filter((entry) => entry.src !== "")) {
     text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
@@ -1091,10 +1067,15 @@ const server = createServer(async (request, response) => {
   }
   // A body that was buffered (an error page, a proxy that did not stream) is
   // read the same way, so one frame parser serves both paths.
-  const answer =
-    state.answer.text === "" && result.body !== ""
-      ? readAnswer(result.body, state.answer.identity)
-      : finishAnswer(state.answer);
+  // A buffered body is answered whole, so the identity rules run over all of it
+  // at once. A streamed one corrects as it goes, and its tail is closed here.
+  const buffered = state.answer.text === "" && result.body !== "";
+  const answer = buffered
+    ? readAnswer(result.body)
+    : finishAnswer(state.answer);
+  if (buffered && state.answer.identity !== null) {
+    answer.text = rewriteIdentity(answer.text, state.answer.identity);
+  }
   const duckError =
     answer.text !== ""
       ? ""
