@@ -97,7 +97,11 @@ const MODELS = [
   { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", images: true, lane: "gemini" }
 ];
 
-/** The chat body duck.ai's own page sends, minus the resumable-stream key. */
+/**
+ * The chat body duck.ai's own page sends, minus the resumable-stream key.
+ * `canUseTools` is what lets the model call WebSearch and GenerateImage; the
+ * generated picture arrives as a `generate-image` frame with raw base64.
+ */
 const CHAT_BODY = (model, messages) => ({
   model,
   messages,
