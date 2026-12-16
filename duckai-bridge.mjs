@@ -758,7 +758,7 @@ const server = createServer(async (request, response) => {
         : gated
           ? "duck.ai held this request at its human gate"
           : result.error === ""
-            ? `duck.ai answered ${result.status}`
+            ? `duck.ai answered ${result.status}${result.body === "" ? "" : `: ${result.body.slice(0, 200)}`}`
             : result.error;
 
   if (answer.text === "") {
