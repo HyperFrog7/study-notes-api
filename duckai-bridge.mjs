@@ -836,9 +836,10 @@ const server = createServer(async (request, response) => {
     chars: answer.text.length,
     ms: Date.now() - startedAt,
     error: answer.text === "" ? duckError : "",
-    // A 200 with no text is the one case that cannot be read from the summary,
-    // so the first few raw frames ride along in the health report.
-    sample: answer.text === "" ? state.sample : []
+    // A 200 with no text is the one case that cannot be read from the summary.
+    // The raw frames name the UI component that carried the answer, but they
+    // can hold the caller's own text, so only a debug deploy reports them.
+    sample: answer.text === "" && DEBUG ? state.sample : []
   };
   if (answer.text === "") {
     const status = gated ? 429 : 502;
