@@ -68,6 +68,8 @@ const FALLBACK = process.env.DUCKAI_FALLBACK !== "0";
  * serial anyway; this only decides how soon the next one may start.
  */
 const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "2500");
+/** Logs the raw stream so a tool call or an image frame can be inspected. */
+const DEBUG = process.env.DUCKAI_DEBUG === "1";
 const FALLBACK_URL = "https://text.pollinations.ai/openai";
 const FALLBACK_MODEL = "openai";
 const ORIGIN = "https://duck.ai";
@@ -99,7 +101,7 @@ const MODELS = [
 const CHAT_BODY = (model, messages) => ({
   model,
   messages,
-  canUseTools: false,
+  canUseTools: true,
   reasoningEffort: "none",
   replySuggestionsVersion: 1,
   canShowGreeting: false
@@ -325,6 +327,7 @@ function normalizeMessages(messages) {
 function readAnswer(body) {
   let text = "";
   let error = "";
+  const images = [];
   for (const line of body.split("\n")) {
     if (!line.startsWith("data: ")) {
       continue;
@@ -348,11 +351,33 @@ function readAnswer(body) {
       } else if (typeof event?.answer === "string" && event?.action === "success") {
         text += event.answer;
       }
+      // Image generation arrives as UI frames: a title, then the finished
+      // picture as raw base64 (no data: prefix). The image carries no text, so
+      // without this it reads as an empty answer.
+      if (event?.name === "generate-image" && typeof event?.data === "object" && event.data !== null) {
+        const data = event.data;
+        if (typeof data.title === "string" && data.title.trim() !== "") {
+          images.push({ alt: data.title.trim(), src: "" });
+        }
+        if (data.status === "success" && typeof data.b64Image === "string" && data.b64Image !== "") {
+          const head = data.b64Image.slice(0, 8);
+          const mime = head.startsWith("iVBOR")
+            ? "image/png"
+            : head.startsWith("UklGR")
+              ? "image/webp"
+              : "image/jpeg";
+          const target = images.length === 0 ? { alt: "generated image", src: "" } : images[images.length - 1];
+          target.src = `data:${mime};base64,${data.b64Image}`;
+        }
+      }
     } catch {
       // A frame the parser cannot read is not an answer; the next one may be.
     }
   }
-  return { text, error };
+  // Grounded answers carry `<citation src="4"></citation>` markers; the text
+  // already names the source, and the tag would render as literal markup.
+  text = text.replace(/<\/?citation[^>]*>/gi, "");
+  return { text, error, images: images.filter((image) => image.src !== "") };
 }
 
 /** The free fallback, so a used-up duck.ai session is not a wall. */
@@ -632,13 +657,16 @@ const server = createServer(async (request, response) => {
     result.status === 429 ||
     HUMAN_GATE.test(result.body) ||
     result.error === "no challenge";
+  if (DEBUG) {
+    console.log(`duckai-bridge: raw ${model} ${result.status}: ${result.body.slice(0, 2500)}`);
+  }
   const geminiLane = MODELS.find((entry) => entry.id === model)?.lane === "gemini";
   const answer =
     result.status === 200
       ? geminiLane
-        ? { text: result.body.trim(), error: "" }
+        ? { text: result.body.trim(), error: "", images: [] }
         : readAnswer(result.body)
-      : { text: "", error: "" };
+      : { text: "", error: "", images: [] };
   const duckError =
     answer.text !== ""
       ? ""
@@ -651,6 +679,9 @@ const server = createServer(async (request, response) => {
             : result.error;
 
   let text = answer.text;
+  for (const image of answer.images) {
+    text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
+  }
   let source = geminiLane ? "gemini" : "duck.ai";
   if (text === "" && FALLBACK && !geminiLane && messages.length > 0) {
     console.log(`duckai-bridge: falling back to Pollinations (${duckError})`);
