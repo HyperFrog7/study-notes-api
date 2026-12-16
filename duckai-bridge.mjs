@@ -102,6 +102,11 @@ const CHAT_BODY = (model, messages) => ({
   model,
   messages,
   canUseTools: true,
+  canUseWebSearch: true,
+  canDelegateImageGeneration: true,
+  canUploadFiles: true,
+  canUseApproxLocation: false,
+  canShowQuestionCards: true,
   reasoningEffort: "none",
   replySuggestionsVersion: 1,
   canShowGreeting: false
@@ -288,20 +293,42 @@ function normalizeMessages(messages) {
   const system = [];
   const turns = [];
   for (const message of messages) {
+    // An image part is a data URL the page can fetch; keep it instead of
+    // flattening the turn to text, because duck.ai reads pictures.
+    const images = Array.isArray(message?.content)
+      ? message.content
+          .filter((part) => part?.type === "image_url" && typeof part?.image_url?.url === "string")
+          .map((part) => part.image_url.url)
+      : [];
     const content = Array.isArray(message?.content)
       ? message.content
           .map((part) => (typeof part?.text === "string" ? part.text : ""))
           .join("\n")
       : String(message?.content ?? "");
     const text = content.trim();
-    if (text === "") {
+    if (text === "" && images.length === 0) {
       continue;
     }
     if (message?.role === "system") {
       system.push(text);
       continue;
     }
-    turns.push({ role: message?.role === "assistant" ? "assistant" : "user", content: text });
+    turns.push({
+      role: message?.role === "assistant" ? "assistant" : "user",
+      content:
+        images.length === 0
+          ? text
+          : [
+              ...(text === "" ? [] : [{ type: "text", text }]),
+              // duck.ai's own shape for an inline upload: the data URL under
+              // `image`, with its MIME type beside it.
+              ...images.map((url) => ({
+                type: "image",
+                mimeType: /^data:(image\/[a-z]+);/i.exec(url)?.[1] ?? "image/png",
+                image: url
+              }))
+            ]
+    });
   }
   if (system.length > 0) {
     const instructions = system.join("\n");
