@@ -223,8 +223,47 @@ function evaluateAsk(tab, model, messages) {
       });
       return { status: response.status, body: await response.text(), error: "" };
     },
-    { model, messages, body: CHAT_BODY(model, messages), origin: ORIGIN }
+    { model, messages, body: CHAT_BODY(model, normalizeMessages(messages)), origin: ORIGIN }
   );
+}
+
+/**
+ * duck.ai accepts user and assistant turns but answers 400 to a `system` role.
+ * Fold system messages into the first user turn so an OpenAI-shaped caller
+ * (Drift sends its persona that way) still works.
+ */
+function normalizeMessages(messages) {
+  const system = [];
+  const turns = [];
+  for (const message of messages) {
+    const content = Array.isArray(message?.content)
+      ? message.content
+          .map((part) => (typeof part?.text === "string" ? part.text : ""))
+          .join("\n")
+      : String(message?.content ?? "");
+    const text = content.trim();
+    if (text === "") {
+      continue;
+    }
+    if (message?.role === "system") {
+      system.push(text);
+      continue;
+    }
+    turns.push({ role: message?.role === "assistant" ? "assistant" : "user", content: text });
+  }
+  if (system.length > 0) {
+    const instructions = system.join("\n");
+    const firstUser = turns.findIndex((turn) => turn.role === "user");
+    if (firstUser === -1) {
+      turns.unshift({ role: "user", content: `Instructions: ${instructions}` });
+    } else {
+      turns[firstUser] = {
+        ...turns[firstUser],
+        content: `Instructions: ${instructions}\n\n${turns[firstUser].content}`
+      };
+    }
+  }
+  return turns;
 }
 
 /** duck.ai streams `data: {"message":"…"}` frames; join the deltas. */
