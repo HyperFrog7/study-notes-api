@@ -55,14 +55,6 @@ const TOKEN = process.env.BRIDGE_TOKEN ?? "";
  */
 const PROXY_RAW = process.env.CHROMIUM_PROXY ?? "";
 /**
- * duck.ai now answers a rate-limited session with a Turnstile gate message
- * instead of an answer. When the gate cannot be cleared, the same request can
- * still be answered by Pollinations (free, keyless, same model family) so a
- * client gets a reply rather than a wall. `DUCKAI_FALLBACK=0` turns that off
- * and a client sees the gate instead.
- */
-const FALLBACK = process.env.DUCKAI_FALLBACK !== "0";
-/**
  * duck.ai's free tier gates a session that is used too fast, so the bridge
  * leaves a gap between calls instead of firing them back to back. The queue is
  * serial anyway; this only decides how soon the next one may start.
@@ -70,8 +62,6 @@ const FALLBACK = process.env.DUCKAI_FALLBACK !== "0";
 const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "2500");
 /** Logs the raw stream so a tool call or an image frame can be inspected. */
 const DEBUG = process.env.DUCKAI_DEBUG === "1";
-const FALLBACK_URL = "https://text.pollinations.ai/openai";
-const FALLBACK_MODEL = "openai";
 const ORIGIN = "https://duck.ai";
 const DEFAULT_MODEL = "gpt-6-luna";
 
@@ -406,29 +396,6 @@ function readAnswer(body) {
   return { text, error, images: images.filter((image) => image.src !== "") };
 }
 
-/** The free fallback, so a used-up duck.ai session is not a wall. */
-async function askFallback(messages, signal) {
-  const response = await fetch(FALLBACK_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      model: FALLBACK_MODEL,
-      messages: normalizeMessages(messages),
-      stream: false,
-      referrer: "drift"
-    }),
-    signal
-  });
-  if (!response.ok) {
-    return { ok: false, status: response.status };
-  }
-  const payload = await response.json().catch(() => null);
-  const text = payload?.choices?.[0]?.message?.content;
-  return typeof text === "string" && text.trim() !== ""
-    ? { ok: true, text: text.trim() }
-    : { ok: false, status: 502 };
-}
-
 function send(response, status, payload) {
   const body = JSON.stringify(payload);
   response.writeHead(status, {
@@ -439,12 +406,6 @@ function send(response, status, payload) {
   response.end(body);
 }
 
-/**
- * Signed-out gemini.google.com/app has a composer but no public endpoint, so
- * the lane drives the page itself: a fresh chat per call (no shared history
- * between callers), the folded prompt typed into the box, the send button
- * pressed, and the last `model-response` read until it stops changing.
- */
 function readBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -468,7 +429,6 @@ const server = createServer(async (request, response) => {
 
   if (url.pathname === "/health") {
     const egress = url.searchParams.get("egress") === "1";
-    const probe = url.searchParams.get("fallback") === "1";
     let egressReport;
     if (egress) {
       // Which address the browser really leaves from: Cloudflare's trace names
@@ -495,15 +455,9 @@ const server = createServer(async (request, response) => {
         }
       })();
     }
-    const fallback = probe
-      ? await askFallback([{ role: "user", content: "ok" }], AbortSignal.timeout(20_000))
-          .then((result) => ({ ok: result.ok, status: result.ok ? 200 : result.status }))
-          .catch((error) => ({ ok: false, status: 0, detail: String(error) }))
-      : undefined;
     send(response, 200, {
       ok: true,
       browser: page !== null && !page.isClosed(),
-      fallback,
       egress: egressReport,
       modelGapMs: MIN_GAP_MS
     });
@@ -608,20 +562,6 @@ const server = createServer(async (request, response) => {
   for (const image of answer.images) {
     text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
   }
-  let source = "duck.ai";
-  if (text === "" && FALLBACK && messages.length > 0) {
-    console.log(`duckai-bridge: falling back to Pollinations (${duckError})`);
-    const fallback = await askFallback(messages).catch((error) => {
-      console.log(`duckai-bridge: fallback failed: ${String(error)}`);
-      return { ok: false, status: 0, detail: String(error) };
-    });
-    if (fallback.ok) {
-      text = fallback.text;
-      source = "pollinations";
-    } else {
-      console.log(`duckai-bridge: fallback answered nothing (${fallback.status})`);
-    }
-  }
   if (text === "") {
     const status = gated ? 429 : 502;
     response.setHeader(
@@ -635,10 +575,6 @@ const server = createServer(async (request, response) => {
     });
     return;
   }
-  if (source !== "duck.ai") {
-    response.setHeader("x-duckai-fallback", source);
-  }
-
   if (!wantsStream) {
     send(response, 200, {
       id: "duckai-bridge",
