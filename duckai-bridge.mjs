@@ -28,6 +28,7 @@
 // Then point Drift at it with FREE_AI_UPSTREAM.
 
 import { createServer } from "node:http";
+import { execFile } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 
 // The bridge is imported by the repo (where @playwright/test is installed) and
@@ -85,14 +86,43 @@ const HUMAN_GATE = /turnstile|captcha|verify (?:that )?you are (?:a )?human|not 
  * has access. Kept as a constant because the bridge should answer a model list
  * even while the browser is closed.
  */
-const MODELS = [
-  { id: "gpt-6-luna", name: "GPT-6 Luna", images: true },
-  { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", images: true },
-  { id: "gpt-5.4-mini", name: "GPT-5.4 mini", images: true },
-  { id: "mistral-small-2603", name: "Mistral Small 4", images: false },
-  { id: "tinfoil/gpt-oss-120b", name: "gpt-oss 120B", images: false },
-  { id: "tinfoil/gemma4-31b", name: "Gemma 4 31B", images: true }
+const DUCKAI_MODELS = [
+  { id: "gpt-6-luna", name: "GPT-6 Luna", images: true, owned_by: "duck.ai" },
+  { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", images: true, owned_by: "duck.ai" },
+  { id: "gpt-5.4-mini", name: "GPT-5.4 mini", images: true, owned_by: "duck.ai" },
+  { id: "mistral-small-2603", name: "Mistral Small 4", images: false, owned_by: "duck.ai" },
+  { id: "tinfoil/gpt-oss-120b", name: "gpt-oss 120B", images: false, owned_by: "duck.ai" },
+  { id: "tinfoil/gemma4-31b", name: "Gemma 4 31B", images: true, owned_by: "duck.ai" }
 ];
+
+/**
+ * Free OpenCode inference models, served by the same bridge as duck.ai's.
+ * Their ids carry the `opencode/` provider prefix so a request is routed to the
+ * OpenCode inference API rather than the duck.ai browser, and so older clients
+ * that only know duck.ai's ids keep working unchanged.
+ */
+const OPENCODE_MODELS = [
+  { id: "opencode/deepseek-v4.1-flash-free", name: "DeepSeek V4.1 Flash", images: true, owned_by: "opencode" },
+  { id: "opencode/mimo-v2.6-flash-free", name: "MiMo V2.6 Flash", images: true, owned_by: "opencode" },
+  { id: "opencode/nemotron-3.5-super-vl-free", name: "Nemotron 3.5 Super VL", images: true, owned_by: "opencode" },
+  { id: "opencode/nemotron-3.5-lightning-free", name: "Nemotron 3.5 Lightning", images: false, owned_by: "opencode" },
+  { id: "opencode/hy4-flash-free", name: "Hy4 Flash", images: true, owned_by: "opencode" },
+  { id: "opencode/subq-savant-1.4-free", name: "SubQ Savant 1.4", images: true, owned_by: "opencode" },
+  { id: "opencode/muse-ember-1.1-free", name: "Muse Ember 1.1", images: true, owned_by: "opencode" },
+  { id: "opencode/flint-v1.1-free", name: "Flint 1.1", images: false, owned_by: "opencode" },
+  { id: "opencode/iceman-free", name: "Iceman", images: false, owned_by: "opencode" },
+  { id: "opencode/big-pickle", name: "Big Pickle", images: false, owned_by: "opencode" }
+];
+
+const MODELS = [...DUCKAI_MODELS, ...OPENCODE_MODELS];
+const OPENCODE_INFERENCE_URL = (
+  process.env.OPENCODE_INFERENCE_URL ?? "https://opencode.ai/inference/openai/v1/chat/completions"
+).trim();
+/** Optional explicit OpenCode credential; without it the bridge reads opencode's own login. */
+const OPENCODE_TOKEN_ENV = (process.env.OPENCODE_TOKEN ?? "").trim();
+const OPENCODE_ORG_ENV = (process.env.OPENCODE_ORG_ID ?? "").trim();
+let opencodeAuthCache = null;
+const OPENCODE_AUTH_TTL_MS = 5 * 60 * 1000;
 
 /**
  * The chat body duck.ai's own page sends, minus the resumable-stream key.
@@ -944,6 +974,304 @@ function readBody(request) {
   });
 }
 
+/**
+ * The OpenCode credential: an explicit env token when the deployment sets one,
+ * otherwise the local CLI's stored OAuth login (read through `opencode auth
+ * export` so the bridge never parses the CLI's own credential store). A host
+ * with neither falls back to the public free-tier bearer the OpenCode clients
+ * use to probe the free pool.
+ */
+function readOpencodeCliAuth() {
+  return new Promise((resolve) => {
+    execFile(
+      process.env.OPENCODE_BIN || "opencode",
+      ["auth", "export"],
+      { timeout: 8000, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        if (error) {
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout);
+          const entries = Array.isArray(parsed) ? parsed : [];
+          const entry =
+            entries.find((item) => item && item.integrationID === "opencode") ?? entries[0] ?? null;
+          const value = entry && entry.value;
+          if (value && typeof value.access === "string" && value.access !== "") {
+            resolve({
+              token: value.access,
+              org: typeof value.metadata?.orgID === "string" ? value.metadata.orgID : ""
+            });
+            return;
+          }
+        } catch {
+          // Fall through to the public bearer.
+        }
+        resolve(null);
+      }
+    );
+  });
+}
+
+async function opencodeAuth() {
+  const now = Date.now();
+  if (opencodeAuthCache !== null && now - opencodeAuthCache.at < OPENCODE_AUTH_TTL_MS) {
+    return opencodeAuthCache;
+  }
+  let auth;
+  if (OPENCODE_TOKEN_ENV !== "") {
+    auth = { token: OPENCODE_TOKEN_ENV, org: OPENCODE_ORG_ENV };
+  } else {
+    const cli = await readOpencodeCliAuth();
+    auth = cli !== null
+      ? { token: cli.token, org: OPENCODE_ORG_ENV || cli.org }
+      : { token: "public", org: OPENCODE_ORG_ENV };
+  }
+  opencodeAuthCache = { ...auth, at: now };
+  return opencodeAuthCache;
+}
+
+/** Pulls the provider's message out of OpenCode's error envelope. */
+function opencodeError(text, status) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  let message = "";
+  let kind = "";
+  if (trimmed !== "") {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const error = parsed && typeof parsed === "object" ? parsed.error : null;
+      if (typeof error === "string") {
+        message = error;
+      } else if (error && typeof error === "object") {
+        if (typeof error.message === "string") {
+          message = error.message;
+        }
+        if (typeof error.type === "string") {
+          kind = error.type;
+        }
+      }
+    } catch {
+      message = trimmed.slice(0, 500);
+    }
+  }
+  const limited = /limit|quota/i.test(kind) || /free usage limit/i.test(message) || status === 429;
+  if (limited) {
+    return {
+      status: 429,
+      message: "OpenCode's free models have reached their usage limit. Try again later or pick another model."
+    };
+  }
+  return {
+    status: status >= 400 && status < 600 ? status : 502,
+    message: message || `OpenCode answered ${status}.`
+  };
+}
+
+/** One client-facing frame from an OpenCode chat chunk. */
+function opencodeParts(payload) {
+  let text = "";
+  let reasoning = "";
+  try {
+    const parsed = typeof payload === "string" ? JSON.parse(payload) : payload;
+    if (parsed && typeof parsed === "object" && parsed.error) {
+      return { text, reasoning, error: opencodeError(JSON.stringify(parsed), 502) };
+    }
+    const choice = parsed?.choices?.[0];
+    const delta = choice?.delta ?? choice?.message;
+    if (delta && typeof delta === "object") {
+      if (typeof delta.content === "string") {
+        text = delta.content;
+      }
+      if (typeof delta.reasoning_content === "string") {
+        reasoning = delta.reasoning_content;
+      } else if (typeof delta.reasoning === "string") {
+        reasoning = delta.reasoning;
+      }
+    }
+  } catch {
+    // Half-written JSON or a comment is not a delta.
+  }
+  return { text, reasoning, error: null };
+}
+
+/**
+ * Routes one `opencode/...` completion to OpenCode's OpenAI-compatible
+ * inference endpoint. The upstream stream is re-framed into the same Drift SSE
+ * chunks the duck.ai path sends, so both providers look identical to the page.
+ */
+async function handleOpencodeRequest(modelEntry, messages, parsed, response, wantsStream) {
+  const auth = await opencodeAuth();
+  const bareModel = modelEntry.id.replace(/^opencode\//, "");
+  const tools = chatTools(parsed);
+  const body = {
+    model: bareModel,
+    messages,
+    stream: wantsStream,
+    ...(wantsStream ? { stream_options: { include_usage: true } } : {}),
+    ...(tools.reasoning ? { reasoning_effort: "low" } : {})
+  };
+  let upstream;
+  try {
+    upstream = await fetch(OPENCODE_INFERENCE_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth.token}`,
+        "User-Agent": "opencode/latest/2.4.4/cli",
+        "x-opencode-client": "cli",
+        ...(auth.org === "" ? {} : { "x-opencode-org-id": auth.org })
+      },
+      body: JSON.stringify(body)
+    });
+  } catch (error) {
+    send(response, 502, { error: `OpenCode did not answer: ${String(error)}` });
+    return;
+  }
+
+  if (!upstream.ok) {
+    const text = await upstream.text().catch(() => "");
+    const failure = opencodeError(text, upstream.status);
+    const retry = upstream.headers.get("retry-after");
+    if (retry !== null) {
+      response.setHeader("retry-after", retry);
+    }
+    send(response, failure.status, { error: failure.message });
+    return;
+  }
+
+  const contentType = upstream.headers.get("content-type") ?? "";
+  if (!wantsStream || !contentType.includes("text/event-stream") || upstream.body === null) {
+    const text = await upstream.text();
+    const parts = opencodeParts(text);
+    if (parts.error !== null) {
+      send(response, parts.error.status, { error: parts.error.message });
+      return;
+    }
+    if (parts.text === "" && parts.reasoning === "") {
+      send(response, 502, { error: "OpenCode sent no text." });
+      return;
+    }
+    send(response, 200, {
+      id: "opencode-bridge",
+      object: "chat.completion",
+      model: modelEntry.id,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: parts.text,
+            ...(parts.reasoning === "" ? {} : { reasoning: parts.reasoning })
+          },
+          finish_reason: "stop"
+        }
+      ]
+    });
+    return;
+  }
+
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let carry = "";
+  let answer = "";
+  let reasoning = "";
+  let failure = null;
+  let started = false;
+  const open = () => {
+    if (started) {
+      return;
+    }
+    started = true;
+    response.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-store",
+      "access-control-allow-origin": "*"
+    });
+  };
+  const emit = (text) => {
+    if (text === "" || response.writableEnded || response.destroyed) {
+      return;
+    }
+    open();
+    answer += text;
+    response.write(sseChunk(text, modelEntry.id));
+  };
+  const emitReasoning = (text) => {
+    if (text === "" || response.writableEnded || response.destroyed) {
+      return;
+    }
+    open();
+    reasoning += text;
+    response.write(sseReasoning(text, modelEntry.id));
+  };
+  const consumeLine = (line) => {
+    const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (!raw.startsWith("data:")) {
+      return;
+    }
+    const payload = raw.slice(5).trim();
+    if (payload === "" || payload === "[DONE]") {
+      return;
+    }
+    const parts = opencodeParts(payload);
+    if (parts.error !== null) {
+      failure = parts.error;
+      return;
+    }
+    if (parts.reasoning !== "" && tools.reasoning) {
+      emitReasoning(parts.reasoning);
+    }
+    if (parts.text !== "") {
+      emit(parts.text);
+    }
+  };
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      carry += decoder.decode(value, { stream: true });
+      const lines = carry.split("\n");
+      carry = lines.pop() ?? "";
+      for (const line of lines) {
+        consumeLine(line);
+      }
+    }
+    carry += decoder.decode();
+    if (carry !== "") {
+      consumeLine(carry);
+    }
+  } catch (error) {
+    failure = { status: 502, message: `OpenCode stream failed: ${String(error)}` };
+  } finally {
+    reader.releaseLock();
+  }
+  if (!started) {
+    const error = failure ?? { status: 502, message: "OpenCode sent no text." };
+    send(response, error.status, { error: error.message });
+    return;
+  }
+  if (failure !== null && answer === "" && reasoning === "") {
+    // The head was not sent because nothing opened the stream yet.
+    send(response, failure.status, { error: failure.message });
+    return;
+  }
+  if (response.writableEnded || response.destroyed) {
+    return;
+  }
+  if (reasoning !== "" && !tools.reasoning) {
+    // Nothing to do: reasoning deltas were already skipped when reasoning is off.
+  }
+  if (answer === "" && reasoning === "") {
+    response.end();
+    return;
+  }
+  response.write("data: [DONE]\n\n");
+  response.end();
+}
+
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
 
@@ -1007,7 +1335,7 @@ const server = createServer(async (request, response) => {
   if (request.method === "GET" && url.pathname === "/v1/models") {
     send(response, 200, {
       object: "list",
-      data: MODELS.map((model) => ({ id: model.id, object: "model", owned_by: "duck.ai", ...model }))
+      data: MODELS.map((model) => ({ ...model, object: "model", owned_by: model.owned_by ?? "duck.ai" }))
     });
     return;
   }
@@ -1050,6 +1378,11 @@ const server = createServer(async (request, response) => {
   const startedAt = Date.now();
   const model = MODELS.some((entry) => entry.id === parsed?.model) ? parsed.model : DEFAULT_MODEL;
   const wantsStream = parsed?.stream !== false;
+  const opencodeModel = OPENCODE_MODELS.find((entry) => entry.id === model);
+  if (opencodeModel !== undefined) {
+    await handleOpencodeRequest(opencodeModel, messages, parsed, response, wantsStream);
+    return;
+  }
 
   /**
    * The answer is forwarded as duck.ai writes it. The response head is held
