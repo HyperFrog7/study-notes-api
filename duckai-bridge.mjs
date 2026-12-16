@@ -124,6 +124,14 @@ let browser = null;
 let page = null;
 let queue = Promise.resolve();
 let lastCallAt = 0;
+let callSeq = 0;
+const bootedAt = Date.now();
+/**
+ * One entry per in-flight chat: the tab pushes duck.ai's frames through the
+ * `__duckLine` binding while its fetch is still open, and this map carries them
+ * to the request that owns them.
+ */
+const streams = new Map();
 
 /** One browser, one tab, one request at a time: the tab is the session. */
 async function ensurePage() {
@@ -141,6 +149,26 @@ async function ensurePage() {
     args: ["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"]
   });
   page = browser.pages()[0] ?? (await browser.newPage());
+  // Every frame batch duck.ai sends is handed here as it arrives, so an answer
+  // is passed on while it is still being written rather than after it lands.
+  await page.exposeBinding("__duckLine", (_source, id, batch) => {
+    const stream = streams.get(String(id));
+    if (DEBUG) {
+      // Whether duck.ai really streams, or hands the whole body over at the
+      // end, is visible here: the arrival times are the page's own.
+      console.log(
+        `duckai-bridge: ${String(batch).length} bytes at ${((Date.now() - bootedAt) / 1000).toFixed(2)}s`
+      );
+    }
+    if (stream === undefined) {
+      return;
+    }
+    for (const line of String(batch).split("\n")) {
+      if (line !== "") {
+        stream.emit(consumeFrame(stream.answer, line));
+      }
+    }
+  });
   page.on("framenavigated", (frame) => {
     if (frame === page.mainFrame()) {
       console.log(`duckai-bridge: navigated ${frame.url()}`);
@@ -175,52 +203,68 @@ async function ensurePage() {
  * own bundle does the same thing, and doing it in this context keeps one
  * implementation instead of trusting the app to expose one.
  */
-async function ask(model, messages) {
-  let result = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const tab = await ensurePage();
-    try {
-      result = await evaluateAsk(tab, model, messages);
-    } catch (error) {
-      const message = String(error);
-      console.log(`duckai-bridge: evaluate failed: ${message}`);
-      if (/Execution context was destroyed|Target closed|navigation/i.test(message)) {
-        await browser?.close().catch(() => undefined);
+async function ask(model, messages, state) {
+  const id = `call-${++callSeq}`;
+  if (state !== undefined) {
+    streams.set(id, { answer: state.answer, emit: (delta) => state.emit(delta) });
+  }
+  try {
+    let result = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const tab = await ensurePage();
+      try {
+        result = await evaluateAsk(tab, model, messages, id);
+      } catch (error) {
+        const message = String(error);
+        console.log(`duckai-bridge: evaluate failed: ${message}`);
+        if (/Execution context was destroyed|Target closed|navigation/i.test(message)) {
+          await browser?.close().catch(() => undefined);
+          browser = null;
+          page = null;
+          continue;
+        }
+        throw error;
+      }
+      // A missing challenge or a gate is the session, not the request: a fresh
+      // document (and its cookie jar) is the only thing that clears it, and a
+      // rate-limited address needs a little time before it answers again.
+      const gated =
+        HUMAN_GATE.test(result.body) ||
+        result.error === "no challenge" ||
+        (state !== undefined && HUMAN_GATE.test(state.answer.error));
+      if (result.status === 200 && !gated) {
+        return result;
+      }
+      console.log(
+        `duckai-bridge: attempt ${attempt + 1} answered ${result.status}` +
+          `${gated ? " (gate)" : ""}${result.body === "" ? "" : `: ${result.body.slice(0, 160)}`}`
+      );
+      // A streamed answer cannot be replayed: the client already has it.
+      if (attempt === 1 || (state !== undefined && state.started)) {
+        return result;
+      }
+      // Nothing reached the client yet, so the retry starts from a clean slate.
+      if (state !== undefined && state.answer.text === "") {
+        state.answer.error = "";
+      }
+      // Reload rather than relaunch: the profile is persistent, so a fresh
+      // browser would carry the same cookies and cost another slow boot.
+      await page?.reload({ waitUntil: "domcontentloaded", timeout: 180_000 }).catch(() => {
+        browser?.close().catch(() => undefined);
         browser = null;
         page = null;
-        continue;
-      }
-      throw error;
+      });
+      await new Promise((resolve) => setTimeout(resolve, result.status === 429 ? 4_000 : 1_500));
     }
-    // A missing challenge or a gate is the session, not the request: a fresh
-    // document (and its cookie jar) is the only thing that clears it, and a
-    // rate-limited address needs a little time before it answers again.
-    const gated = HUMAN_GATE.test(result.body) || result.error === "no challenge";
-    if (result.status === 200 && !gated) {
-      return result;
-    }
-    console.log(
-      `duckai-bridge: attempt ${attempt + 1} answered ${result.status}` +
-        `${gated ? " (gate)" : ""}${result.body === "" ? "" : `: ${result.body.slice(0, 160)}`}`
-    );
-    if (attempt === 1) {
-      return result;
-    }
-    // Reload rather than relaunch: the profile is persistent, so a fresh
-    // browser would carry the same cookies and cost another slow boot.
-    await page?.reload({ waitUntil: "domcontentloaded", timeout: 180_000 }).catch(() => {
-      browser?.close().catch(() => undefined);
-      browser = null;
-      page = null;
-    });
-    await new Promise((resolve) => setTimeout(resolve, result.status === 429 ? 4_000 : 1_500));
+    return result ?? { status: 0, body: "", error: "duck.ai page never settled" };
+  } finally {
+    streams.delete(id);
   }
-  return result ?? { status: 0, body: "", error: "duck.ai page never settled" };
 }
 
-function evaluateAsk(tab, model, messages) {
+function evaluateAsk(tab, model, messages, id) {
   return tab.evaluate(
-    async ({ model, messages, body, origin }) => {
+    async ({ model, messages, body, origin, id }) => {
       const hash = async (raw) => {
         const digest = await crypto.subtle.digest(
           "SHA-256",
@@ -268,9 +312,58 @@ function evaluateAsk(tab, model, messages) {
         },
         body: JSON.stringify(body)
       });
-      return { status: response.status, body: await response.text(), error: "" };
+      if (!response.ok || response.body === null) {
+        return { status: response.status, body: await response.text().catch(() => ""), error: "" };
+      }
+      // duck.ai answers as an event stream, so it is read as it arrives. Frames
+      // are batched by size or by time, because one round trip per token would
+      // spend the bridge's tiny CPU on binding calls instead of proxying.
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let carry = "";
+      let pending = "";
+      let lastFlush = Date.now();
+      const flush = async () => {
+        if (pending === "") {
+          return;
+        }
+        const batch = pending;
+        pending = "";
+        lastFlush = Date.now();
+        if (typeof window.__duckLine === "function") {
+          await window.__duckLine(id, batch);
+        }
+      };
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) {
+            break;
+          }
+          carry += decoder.decode(value, { stream: true });
+          const lines = carry.split("\n");
+          carry = lines.pop() ?? "";
+          for (const line of lines) {
+            const frame = /^data:\s?(.*)$/.exec(line);
+            if (frame !== null) {
+              pending += `${frame[1]}\n`;
+            }
+          }
+          if (pending.length >= 96 || (pending !== "" && Date.now() - lastFlush >= 90)) {
+            await flush();
+          }
+        }
+        const frame = /^data:\s?(.*)$/.exec(carry.trim());
+        if (frame !== null) {
+          pending += `${frame[1]}\n`;
+        }
+        await flush();
+      } finally {
+        reader.releaseLock?.();
+      }
+      return { status: response.status, body: "", error: "" };
     },
-    { model, messages, body: CHAT_BODY(model, normalizeMessages(messages)), origin: ORIGIN }
+    { model, messages, body: CHAT_BODY(model, normalizeMessages(messages)), origin: ORIGIN, id }
   );
 }
 
@@ -335,65 +428,129 @@ function normalizeMessages(messages) {
   return turns;
 }
 
+/** Citation markers are markup, not prose: the sentence already names the source. */
+const CITATION_TAG = /<\/?citation[^>]*>/gi;
+const CITATION_OPENERS = ["<citation", "</citation"];
+
 /**
- * duck.ai streams `data: {"message":"…"}` frames; join the deltas. An error
- * frame also carries a `message`, and a gate puts its refusal there, so a frame
- * whose action is `error` is a failure and never part of the answer.
+ * A tag can straddle two frames, so a tail that could still become one is left
+ * held until the next frame completes it or the answer ends.
  */
-function readAnswer(body) {
-  let text = "";
-  let error = "";
-  const images = [];
-  for (const line of body.split("\n")) {
-    if (!line.startsWith("data: ")) {
-      continue;
-    }
-    const payload = line.slice(6).trim();
-    if (payload === "" || payload === "[DONE]") {
-      continue;
-    }
-    try {
-      const event = JSON.parse(payload);
-      if (event !== null && typeof event === "object" && event.action === "error") {
-        if (typeof event.message === "string" && event.message.trim() !== "") {
-          error = event.message;
-        } else if (typeof event.type === "string") {
-          error = `duck.ai refused the request (${event.type})`;
-        }
-        continue;
-      }
-      if (typeof event?.message === "string") {
-        text += event.message;
-      } else if (typeof event?.answer === "string" && event?.action === "success") {
-        text += event.answer;
-      }
-      // Image generation arrives as UI frames: a title, then the finished
-      // picture as raw base64 (no data: prefix). The image carries no text, so
-      // without this it reads as an empty answer.
-      if (event?.name === "generate-image" && typeof event?.data === "object" && event.data !== null) {
-        const data = event.data;
-        if (typeof data.title === "string" && data.title.trim() !== "") {
-          images.push({ alt: data.title.trim(), src: "" });
-        }
-        if (data.status === "success" && typeof data.b64Image === "string" && data.b64Image !== "") {
-          const head = data.b64Image.slice(0, 8);
-          const mime = head.startsWith("iVBOR")
-            ? "image/png"
-            : head.startsWith("UklGR")
-              ? "image/webp"
-              : "image/jpeg";
-          const target = images.length === 0 ? { alt: "generated image", src: "" } : images[images.length - 1];
-          target.src = `data:${mime};base64,${data.b64Image}`;
-        }
-      }
-    } catch {
-      // A frame the parser cannot read is not an answer; the next one may be.
+function partialTagStart(text) {
+  for (let size = Math.min(text.length, 10); size >= 1; size -= 1) {
+    const tail = text.slice(-size).toLowerCase();
+    if (CITATION_OPENERS.some((opener) => opener.startsWith(tail))) {
+      return text.length - size;
     }
   }
-  // Grounded answers carry `<citation src="4"></citation>` markers; the text
-  // already names the source, and the tag would render as literal markup.
-  text = text.replace(/<\/?citation[^>]*>/gi, "");
-  return { text, error, images: images.filter((image) => image.src !== "") };
+  return -1;
+}
+
+/** The answer as it accumulates, frame by frame. */
+function createAnswer() {
+  return { text: "", error: "", images: [], carry: "" };
+}
+
+/**
+ * One duck.ai frame: a text delta is returned for the client, an error is
+ * recorded (a gate puts its refusal in a frame's `message`), and an image frame
+ * keeps its title and bytes.
+ */
+function consumeFrame(answer, payload) {
+  const trimmed = payload.trim();
+  if (trimmed === "" || trimmed === "[DONE]") {
+    return "";
+  }
+  let event;
+  try {
+    event = JSON.parse(trimmed);
+  } catch {
+    // A frame the parser cannot read is not an answer; the next one may be.
+    return "";
+  }
+  if (event !== null && typeof event === "object" && event.action === "error") {
+    if (typeof event.message === "string" && event.message.trim() !== "") {
+      answer.error = event.message;
+    } else if (typeof event.type === "string") {
+      answer.error = `duck.ai refused the request (${event.type})`;
+    }
+    return "";
+  }
+  // Image generation arrives as UI frames: a title, then the finished picture
+  // as raw base64 (no data: prefix). The image carries no text, so without this
+  // it reads as an empty answer.
+  if (event?.name === "generate-image" && typeof event?.data === "object" && event.data !== null) {
+    const data = event.data;
+    if (typeof data.title === "string" && data.title.trim() !== "") {
+      answer.images.push({ alt: data.title.trim(), src: "" });
+    }
+    if (data.status === "success" && typeof data.b64Image === "string" && data.b64Image !== "") {
+      const head = data.b64Image.slice(0, 8);
+      const mime = head.startsWith("iVBOR")
+        ? "image/png"
+        : head.startsWith("UklGR")
+          ? "image/webp"
+          : "image/jpeg";
+      const target =
+        answer.images.length === 0
+          ? { alt: "generated image", src: "" }
+          : answer.images[answer.images.length - 1];
+      target.src = `data:${mime};base64,${data.b64Image}`;
+    }
+  }
+  let delta = "";
+  if (typeof event?.message === "string") {
+    delta = event.message;
+  } else if (typeof event?.answer === "string" && event?.action === "success") {
+    delta = event.answer;
+  }
+  if (delta === "") {
+    return "";
+  }
+  answer.carry += delta;
+  const cut = partialTagStart(answer.carry);
+  const safe = cut === -1 ? answer.carry : answer.carry.slice(0, cut);
+  answer.carry = cut === -1 ? "" : answer.carry.slice(cut);
+  const clean = safe.replace(CITATION_TAG, "");
+  answer.text += clean;
+  return clean;
+}
+
+/**
+ * The finished answer: whatever text was held back, plus the picture markdown.
+ * `extra` is the part the client has not seen yet, for a stream that has been
+ * forwarding deltas as they arrived.
+ */
+function finishAnswer(answer) {
+  const base = answer.text;
+  let text = base + answer.carry.replace(CITATION_TAG, "");
+  answer.carry = "";
+  for (const image of answer.images.filter((entry) => entry.src !== "")) {
+    text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
+  }
+  return { text, error: answer.error, extra: text.slice(base.length) };
+}
+
+/** A buffered body read with the same frame rules as the live stream. */
+function readAnswer(body) {
+  const answer = createAnswer();
+  for (const line of body.split("\n")) {
+    if (!line.startsWith("data:")) {
+      continue;
+    }
+    consumeFrame(answer, line.replace(/^data:\s?/, ""));
+  }
+  return finishAnswer(answer);
+}
+
+/** One client-facing SSE frame, in the OpenAI chunk shape Drift already reads. */
+function sseChunk(text, model) {
+  return `data: ${JSON.stringify({
+    id: "duckai-bridge",
+    object: "chat.completion.chunk",
+    model,
+    choices: [{ index: 0, delta: { content: text } }]
+  })}\n\n`;
 }
 
 function send(response, status, payload) {
@@ -520,6 +677,35 @@ const server = createServer(async (request, response) => {
   const model = MODELS.some((entry) => entry.id === parsed?.model) ? parsed.model : DEFAULT_MODEL;
   const wantsStream = parsed?.stream !== false;
 
+  /**
+   * The answer is forwarded as duck.ai writes it. The response head is held
+   * until the first real delta, so a gate that refuses before any text can
+   * still answer JSON with a status a client reads.
+   */
+  const state = {
+    answer: createAnswer(),
+    started: false,
+    emit(delta) {
+      if (!wantsStream || delta === "") {
+        return;
+      }
+      // A client that hung up stops the forwarding; the tab still finishes its
+      // own fetch, so the next request starts from a settled page.
+      if (response.writableEnded || response.destroyed) {
+        return;
+      }
+      if (!this.started) {
+        this.started = true;
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-store",
+          "access-control-allow-origin": "*"
+        });
+      }
+      response.write(sseChunk(delta, model));
+    }
+  };
+
   // One tab means one conversation at a time; a second request waits its turn
   // instead of racing the first one's challenge.
   const result = await new Promise((resolve) => {
@@ -530,7 +716,7 @@ const server = createServer(async (request, response) => {
       }
       lastCallAt = Date.now();
       try {
-        resolve(await ask(model, messages));
+        resolve(await ask(model, messages, state));
       } catch (error) {
         resolve({ status: 0, body: "", error: String(error) });
       }
@@ -541,12 +727,17 @@ const server = createServer(async (request, response) => {
     result.status === 418 ||
     result.status === 429 ||
     HUMAN_GATE.test(result.body) ||
+    HUMAN_GATE.test(state.answer.error) ||
     result.error === "no challenge";
   if (DEBUG) {
     console.log(`duckai-bridge: raw ${model} ${result.status}: ${result.body.slice(0, 2500)}`);
   }
+  // A body that was buffered (an error page, a proxy that did not stream) is
+  // read the same way, so one frame parser serves both paths.
   const answer =
-    result.status === 200 ? readAnswer(result.body) : { text: "", error: "", images: [] };
+    state.answer.text === "" && result.body !== ""
+      ? readAnswer(result.body)
+      : finishAnswer(state.answer);
   const duckError =
     answer.text !== ""
       ? ""
@@ -558,11 +749,7 @@ const server = createServer(async (request, response) => {
             ? `duck.ai answered ${result.status}`
             : result.error;
 
-  let text = answer.text;
-  for (const image of answer.images) {
-    text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
-  }
-  if (text === "") {
+  if (answer.text === "") {
     const status = gated ? 429 : 502;
     response.setHeader(
       "retry-after",
@@ -580,27 +767,26 @@ const server = createServer(async (request, response) => {
       id: "duckai-bridge",
       object: "chat.completion",
       model,
-      choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }]
+      choices: [{ index: 0, message: { role: "assistant", content: answer.text }, finish_reason: "stop" }]
     });
     return;
   }
 
-  response.writeHead(200, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-store",
-    "access-control-allow-origin": "*"
-  });
-  // The answer arrives whole, so the stream is cosmetic: it is cut into frames
-  // a client can render progressively rather than one large body.
-  for (let i = 0; i < text.length; i += 24) {
-    response.write(
-      `data: ${JSON.stringify({
-        id: "duckai-bridge",
-        object: "chat.completion.chunk",
-        model,
-        choices: [{ index: 0, delta: { content: text.slice(i, i + 24) } }]
-      })}\n\n`
-    );
+  // The stream is open already when any text arrived; a picture-only answer
+  // opens it here, and the held-back tail and image markdown close it.
+  if (!state.started) {
+    state.started = true;
+    response.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-store",
+      "access-control-allow-origin": "*"
+    });
+  }
+  if (response.writableEnded || response.destroyed) {
+    return;
+  }
+  if (answer.extra !== "") {
+    response.write(sseChunk(answer.extra, model));
   }
   response.write("data: [DONE]\n\n");
   response.end();
