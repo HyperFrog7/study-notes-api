@@ -85,6 +85,7 @@ async function ensurePage() {
     return page;
   }
   mkdirSync(PROFILE, { recursive: true });
+  console.log("duckai-bridge: starting browser");
   browser = await chromium.launchPersistentContext(PROFILE, {
     headless: HEADLESS,
     ...(existsSync(CHROMIUM) ? { executablePath: CHROMIUM } : {}),
@@ -93,11 +94,31 @@ async function ensurePage() {
     args: ["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"]
   });
   page = browser.pages()[0] ?? (await browser.newPage());
-  await page.goto(`${ORIGIN}/`, { waitUntil: "load", timeout: 60_000 });
-  // The app needs a moment to register its service worker and mint a session;
-  // a request fired during that window reads a jar without it and gets a 418.
-  await page.waitForTimeout(2500);
-  console.log("duckai-bridge: the window is open. If it shows a captcha, solve it there.");
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) {
+      console.log(`duckai-bridge: navigated ${frame.url()}`);
+    }
+  });
+  try {
+    // A free Render instance has 0.1 CPU, so duck.ai's bundle can need more
+    // than a minute to parse; wait for the document, then the load event.
+    await page.goto(`${ORIGIN}/`, { waitUntil: "domcontentloaded", timeout: 180_000 });
+    await page.waitForLoadState("load", { timeout: 120_000 }).catch(() => {
+      console.log("duckai-bridge: load event still pending, carrying on");
+    });
+    // The app needs a moment to register its service worker and mint a
+    // session; a request fired before that reads a jar without it and gets 418.
+    await page.waitForTimeout(2500);
+  } catch (error) {
+    console.log(`duckai-bridge: page load failed: ${String(error)}`);
+    // A failed navigation must not leave a browser behind; the next request
+    // starts clean instead of reusing a half-loaded page.
+    await browser.close().catch(() => undefined);
+    browser = null;
+    page = null;
+    throw error;
+  }
+  console.log(`duckai-bridge: the window is open (${page.url()}). If it shows a captcha, solve it there.`);
   return page;
 }
 
@@ -108,7 +129,26 @@ async function ensurePage() {
  * implementation instead of trusting the app to expose one.
  */
 async function ask(model, messages) {
-  const tab = await ensurePage();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const tab = await ensurePage();
+    try {
+      return await evaluateAsk(tab, model, messages);
+    } catch (error) {
+      const message = String(error);
+      console.log(`duckai-bridge: evaluate failed: ${message}`);
+      if (attempt === 0 && /Execution context was destroyed|Target closed|navigation/i.test(message)) {
+        await browser?.close().catch(() => undefined);
+        browser = null;
+        page = null;
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error("duck.ai page never settled");
+}
+
+function evaluateAsk(tab, model, messages) {
   return tab.evaluate(
     async ({ model, messages, body, origin }) => {
       const hash = async (raw) => {
