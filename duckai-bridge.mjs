@@ -518,16 +518,14 @@ const server = createServer(async (request, response) => {
         try {
           const tab = await ensurePage();
           const trace = await tab.evaluate(async () => {
-            const response = await fetch("https://www.cloudflare.com/cdn-cgi/trace");
+            const response = await fetch("https://api.ipify.org?format=json");
             return response.text();
           });
-          const fields = Object.fromEntries(
-            trace
-              .split("\n")
-              .map((line) => line.split("="))
-              .filter((pair) => pair.length === 2)
-          );
-          return { ip: fields.ip ?? "", warp: fields.warp ?? "", loc: fields.loc ?? "" };
+          const parsed = JSON.parse(trace);
+          return {
+            ip: typeof parsed?.ip === "string" ? parsed.ip : "",
+            proxy: PROXY_RAW === "" ? "direct" : "via CHROMIUM_PROXY"
+          };
         } catch (error) {
           return { error: String(error) };
         }
