@@ -495,10 +495,13 @@ function consumeWritingBlock(answer, data) {
     return "";
   }
   let delta;
-  if (block.startsWith(answer.block)) {
+  if (answer.block === "") {
+    // The block is a paragraph of its own, even when prose came before it.
+    delta = `${answer.text === "" ? "" : "\n\n"}${block}`;
+  } else if (block.startsWith(answer.block)) {
     delta = block.slice(answer.block.length);
   } else {
-    delta = `${answer.text === "" ? "" : "\n\n"}${block}`;
+    delta = `\n\n${block}`;
   }
   answer.block = block;
   answer.text += delta;
