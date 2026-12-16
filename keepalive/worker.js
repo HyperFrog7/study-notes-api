@@ -1,9 +1,11 @@
 // A Cloudflare Worker cron that keeps the Render bridge awake.
 //
-// Render's free tier sleeps a service after 15 quiet minutes. GitHub's
+// Render's free tier sleeps a service after 15 quiet minutes, so the cron is
+// every ten: two windows of headroom instead of one, and a late tick still lands
+// inside. GitHub's
 // scheduled Actions are delayed, dropped under load, and disabled after 60
 // days without a commit, so this runs on a cron trigger instead: free plan,
-// one request every five minutes, no card.
+// one request every ten minutes, no card.
 //
 //   wrangler deploy keepalive/worker.js --name duckai-keepalive
 //
