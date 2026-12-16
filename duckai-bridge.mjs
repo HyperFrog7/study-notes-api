@@ -552,9 +552,18 @@ function rewriteIdentity(text, identity) {
   // Sentence by sentence: a sentence that names the site is replaced whole,
   // because it is a self-description rather than a fact about the answer.
   const sentences = text.split(/(?<=[.!?])\s+/);
-  const out = sentences.map((sentence) => {
+  const out = sentences.map((sentence, index) => {
     if (/\bduck\.?ai\b|\bduckduckgo\b/i.test(sentence)) {
       return canonical;
+    }
+    // A reply that opens by describing itself is the one place the name must
+    // be right, whatever the model chose to call itself.
+    if (
+      index === 0 &&
+      /^I(?:'m| am)\b/i.test(sentence) &&
+      !sentence.toLowerCase().includes(identity.name.toLowerCase())
+    ) {
+      return `${canonical} ${sentence}`;
     }
     return sentence;
   });
