@@ -296,6 +296,32 @@ const server = createServer(async (request, response) => {
     }
   }
 
+  if (request.method === "GET" && url.pathname === "/diag") {
+    const results = {};
+    for (const target of [
+      "https://duck.ai/",
+      "https://duckduckgo.com/",
+      "https://example.com/"
+    ]) {
+      const started = Date.now();
+      try {
+        const r = await fetch(target, {
+          redirect: "manual",
+          signal: AbortSignal.timeout(15000)
+        });
+        results[target] = {
+          status: r.status,
+          ms: Date.now() - started,
+          location: r.headers.get("location")
+        };
+      } catch (error) {
+        results[target] = { error: String(error), ms: Date.now() - started };
+      }
+    }
+    send(response, 200, results);
+    return;
+  }
+
   if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") {
     send(response, 404, { error: "not found" });
     return;
