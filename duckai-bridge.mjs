@@ -28,7 +28,7 @@
 // Then point Drift at it with FREE_AI_UPSTREAM.
 
 import { createServer } from "node:http";
-import { existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 
 // The bridge is imported by the repo (where @playwright/test is installed) and
 // by the container (where playwright is), so neither name is required.
@@ -57,11 +57,12 @@ const PROXY_RAW = process.env.CHROMIUM_PROXY ?? "";
 /**
  * duck.ai's free tier gates a session that is used too fast, so the bridge
  * leaves a gap between calls instead of firing them back to back. The queue is
- * serial anyway; this only decides how soon the next one may start. A long gap
- * is felt as a slow reply (a follow-up sent right after an answer waits for it),
- * so the floor is short and the gate still gets its retry.
+ * serial anyway; this only decides how soon the next one may start. Measured:
+ * a 0.8 s floor gets three of five back-to-back calls turned away at the gate,
+ * while 2.5 s passes the same burst, so the floor stays long. A message sent
+ * after an answer that took longer than this does not wait for it.
  */
-const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "800");
+const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "2500");
 /**
  * Boot the browser at start instead of on the first request. A free instance has
  * 0.1 CPU, so loading duck.ai takes thirty seconds: fine behind a keepalive,
@@ -70,6 +71,8 @@ const MIN_GAP_MS = Number(process.env.DUCKAI_MIN_GAP_MS ?? "800");
 const WARM = process.env.DUCKAI_WARM !== "0";
 /** Logs the raw stream so a tool call or an image frame can be inspected. */
 const DEBUG = process.env.DUCKAI_DEBUG === "1";
+/** Where every raw frame is appended, when set. Empty means no dump. */
+const DUMP = (process.env.DUCKAI_DUMP ?? "").trim();
 const ORIGIN = "https://duck.ai";
 const DEFAULT_MODEL = "gpt-6-luna";
 
@@ -96,12 +99,12 @@ const MODELS = [
  * `canUseTools` is what lets the model call WebSearch and GenerateImage; the
  * generated picture arrives as a `generate-image` frame with raw base64.
  */
-const CHAT_BODY = (model, messages) => ({
+const CHAT_BODY = (model, messages, tools) => ({
   model,
   messages,
-  canUseTools: true,
-  canUseWebSearch: true,
-  canDelegateImageGeneration: true,
+  canUseTools: tools.web || tools.image,
+  canUseWebSearch: tools.web,
+  canDelegateImageGeneration: tools.image,
   canUploadFiles: true,
   canUseApproxLocation: false,
   canShowQuestionCards: true,
@@ -170,6 +173,16 @@ async function ensurePage() {
         `duckai-bridge: ${String(batch).length} bytes at ${((Date.now() - bootedAt) / 1000).toFixed(2)}s`
       );
     }
+    if (DUMP !== "") {
+      // The whole frame, for looking at what duck.ai sends (search sources, a
+      // tool call, an image). A path rather than a log line, because a frame
+      // carrying a source list is longer than a terminal line.
+      try {
+        appendFileSync(DUMP, `${String(batch)}\n`);
+      } catch {
+        // A dump is a debugging aid; it never fails a request.
+      }
+    }
     if (stream === undefined) {
       return;
     }
@@ -218,7 +231,7 @@ async function ensurePage() {
  * own bundle does the same thing, and doing it in this context keeps one
  * implementation instead of trusting the app to expose one.
  */
-async function ask(model, messages, state) {
+async function ask(model, messages, state, tools = { image: true, web: true }) {
   const id = `call-${++callSeq}`;
   if (state !== undefined) {
     streams.set(id, {
@@ -237,7 +250,7 @@ async function ask(model, messages, state) {
       const bootMs = Date.now() - bootBegan;
       const evaluateBegan = Date.now();
       try {
-        result = await evaluateAsk(tab, model, messages, id);
+        result = await evaluateAsk(tab, model, messages, id, tools);
         if (state !== undefined) {
           state.timing = {
             ...(result.timing ?? {}),
@@ -299,7 +312,7 @@ async function ask(model, messages, state) {
   }
 }
 
-function evaluateAsk(tab, model, messages, id) {
+function evaluateAsk(tab, model, messages, id, tools) {
   return tab.evaluate(
     async ({ model, messages, body, origin, id }) => {
       // Where a slow first token goes: the challenge round trip, the chat
@@ -435,8 +448,31 @@ function evaluateAsk(tab, model, messages, id) {
       mark("body", fetchBegan);
       return { status: response.status, body: "", error: "", timing };
     },
-    { model, messages, body: CHAT_BODY(model, normalizeMessages(messages)), origin: ORIGIN, id }
+    {
+      model,
+      messages,
+      body: CHAT_BODY(model, normalizeMessages(messages), tools),
+      origin: ORIGIN,
+      id
+    }
   );
+}
+
+/**
+ * Which of duck.ai's own tools a turn may use. Drift's composer sends
+ * `tools: { image, web }`; a caller that sends nothing, or something malformed,
+ * keeps both, because a plain OpenAI client expects the model to be able to
+ * search.
+ */
+function chatTools(body) {
+  const sent = body?.tools;
+  if (typeof sent !== "object" || sent === null) {
+    return { image: true, web: true };
+  }
+  return {
+    image: sent.image !== false,
+    web: sent.web !== false
+  };
 }
 
 /**
@@ -523,7 +559,17 @@ const WRITING_CHANNELS = ["email", "sms", "messaging_app", "team_chat", "social_
 
 /** The answer as it accumulates, frame by frame. */
 function createAnswer() {
-  return { text: "", error: "", images: [], carry: "", block: "" };
+  return {
+    text: "",
+    error: "",
+    images: [],
+    carry: "",
+    block: "",
+    /** Search sources, in the order the answer cites them. */
+    sources: [],
+    /** `src="N"` to url, from the search tool's own marker map. */
+    sourceUrls: []
+  };
 }
 
 /**
@@ -540,7 +586,8 @@ function consumeWritingBlock(answer, data) {
   if (status !== "rendered" || !WRITING_CHANNELS.includes(channel) || content === "") {
     return "";
   }
-  const block = subject === "" ? content : `${subject}\n\n${content}`;
+  const clean = content.replace(CITATION_TAG, "");
+  const block = subject === "" ? clean : `${subject.replace(CITATION_TAG, "")}\n\n${clean}`;
   if (block === answer.block) {
     return "";
   }
@@ -582,6 +629,22 @@ function consumeFrame(answer, payload) {
       answer.error = `duck.ai refused the request (${event.type})`;
     }
     return "";
+  }
+  // The search tool reports its own marker map: `src="N"` indexes this list,
+  // which is the only thing that ties a citation number to a page.
+  if (event?.role === "tool-invocation" && Array.isArray(event?.data?.urls)) {
+    answer.sourceUrls = event.data.urls.filter((url) => typeof url === "string");
+  }
+  // Each result is then sent as its own frame, with the page's title and site.
+  if (event?.role === "source" && typeof event?.source === "object" && event.source !== null) {
+    const url = typeof event.source.url === "string" ? event.source.url : "";
+    if (url !== "") {
+      answer.sources.push({
+        url,
+        title: typeof event.source.title === "string" ? event.source.title.trim() : "",
+        site: typeof event.source.site === "string" ? event.source.site.trim() : ""
+      });
+    }
   }
   // Image generation arrives as UI frames: a title, then the finished picture
   // as raw base64 (no data: prefix). The image carries no text, so without this
@@ -631,6 +694,34 @@ function consumeFrame(answer, payload) {
 }
 
 /**
+ * The sources a finished answer cites, ordered by the citation map so an index
+ * is the Nth entry, deduped by url, and capped: an answer citing a dozen pages
+ * is a reading list, not a chat reply.
+ */
+const MAX_SOURCES = 12;
+
+function finishSources(answer) {
+  const byUrl = new Map();
+  for (const source of answer.sources) {
+    if (!byUrl.has(source.url)) {
+      byUrl.set(source.url, source);
+    }
+  }
+  const ordered = [];
+  for (const url of answer.sourceUrls) {
+    const source = byUrl.get(url);
+    if (source !== undefined) {
+      ordered.push(source);
+      byUrl.delete(url);
+    }
+  }
+  for (const source of byUrl.values()) {
+    ordered.push(source);
+  }
+  return ordered.slice(0, MAX_SOURCES).map((source, index) => ({ n: index + 1, ...source }));
+}
+
+/**
  * The finished answer: whatever text was held back, plus the picture markdown.
  * `extra` is the part the client has not seen yet, for a stream that has been
  * forwarding deltas as they arrived.
@@ -642,7 +733,12 @@ function finishAnswer(answer) {
   for (const image of answer.images.filter((entry) => entry.src !== "")) {
     text += `${text === "" ? "" : "\n\n"}![${image.alt}](${image.src})`;
   }
-  return { text, error: answer.error, extra: text.slice(base.length) };
+  return {
+    text,
+    error: answer.error,
+    extra: text.slice(base.length),
+    sources: finishSources(answer)
+  };
 }
 
 /** A buffered body read with the same frame rules as the live stream. */
@@ -664,6 +760,20 @@ function sseChunk(text, model) {
     object: "chat.completion.chunk",
     model,
     choices: [{ index: 0, delta: { content: text } }]
+  })}\n\n`;
+}
+
+/**
+ * The source list, sent as one last chunk with no delta. An OpenAI client that
+ * ignores the field loses only the panel; the prose already reads correctly.
+ */
+function sseSources(sources, model) {
+  return `data: ${JSON.stringify({
+    id: "duckai-bridge",
+    object: "chat.completion.chunk",
+    model,
+    sources,
+    choices: [{ index: 0, delta: {} }]
   })}\n\n`;
 }
 
@@ -848,7 +958,7 @@ const server = createServer(async (request, response) => {
       state.queueMs = Date.now() - enqueuedAt;
       lastCallAt = Date.now();
       try {
-        resolve(await ask(model, messages, state));
+        resolve(await ask(model, messages, state, chatTools(parsed)));
       } catch (error) {
         resolve({ status: 0, body: "", error: String(error) });
       }
@@ -915,7 +1025,16 @@ const server = createServer(async (request, response) => {
       id: "duckai-bridge",
       object: "chat.completion",
       model,
-      choices: [{ index: 0, message: { role: "assistant", content: answer.text }, finish_reason: "stop" }]
+      // `sources` is Drift's own field: duck.ai sends a search result as its own
+      // frame, and a citation marker is only a number without it.
+      sources: answer.sources,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: answer.text },
+          finish_reason: "stop"
+        }
+      ]
     });
     return;
   }
@@ -935,6 +1054,9 @@ const server = createServer(async (request, response) => {
   }
   if (answer.extra !== "") {
     response.write(sseChunk(answer.extra, model));
+  }
+  if (answer.sources.length > 0) {
+    response.write(sseSources(answer.sources, model));
   }
   response.write("data: [DONE]\n\n");
   response.end();
