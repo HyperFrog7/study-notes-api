@@ -28,8 +28,9 @@
 // Then point Drift at it with FREE_AI_UPSTREAM.
 
 import { createServer } from "node:http";
-import { execFile } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import net from "node:net";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 
 // The bridge is imported by the repo (where @playwright/test is installed) and
 // by the container (where playwright is), so neither name is required.
@@ -1070,6 +1071,238 @@ function opencodeError(text, status) {
   };
 }
 
+/**
+ * WARP rotation and the OpenCode egress.
+ *
+ * Render's own address is not what OpenCode's free pool counts against; the
+ * container reaches the internet through the usque WARP tunnel that start.sh
+ * keeps on 127.0.0.1:1080. When OpenCode answers that the free pool is spent,
+ * the bridge registers a fresh WARP device, swaps it under the running tunnel
+ * and restarts usque so the next attempt leaves from a new address.
+ */
+const USQUE_BIN = process.env.USQUE_BIN || "usque";
+const USQUE_CONFIG = process.env.USQUE_CONFIG || "/tmp/usque/config.json";
+const OPENCODE_WARP = process.env.OPENCODE_VIA_WARP !== "0" && process.env.DISABLE_WARP !== "1";
+const WARP_SOCKS_HOST = "127.0.0.1";
+const WARP_SOCKS_PORT = Number(process.env.WARP_SOCKS_PORT || "1080");
+
+function portAnswers(port, host) {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, host);
+    socket.setTimeout(400);
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => resolve(false));
+    socket.once("timeout", () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function runQuiet(bin, binArgs, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile(bin, binArgs, { timeout: timeoutMs, maxBuffer: 1 << 20 }, (error) => resolve(!error));
+  });
+}
+
+let warpRotation = null;
+let warpRotations = 0;
+
+/** Rotate WARP: register a fresh device, swap the config, restart usque's socks process. */
+async function rotateWarp(reason) {
+  if (!OPENCODE_WARP) {
+    return false;
+  }
+  if (warpRotation !== null) {
+    return warpRotation;
+  }
+  warpRotation = (async () => {
+    console.log(`duckai-bridge: rotating WARP (${reason})`);
+    // Registered into a sibling file and renamed over the config the start loop
+    // reads, so a half-written config is never the one usque starts from.
+    const next = `${USQUE_CONFIG}.next`;
+    const registered = await runQuiet(
+      USQUE_BIN,
+      ["-c", next, "register", "-a", "-n", "study-notes-api"],
+      30000
+    );
+    if (!registered) {
+      console.log("duckai-bridge: WARP registration failed; keeping the current tunnel");
+      return false;
+    }
+    try {
+      renameSync(next, USQUE_CONFIG);
+    } catch (error) {
+      console.log(`duckai-bridge: could not replace the WARP config: ${String(error)}`);
+      return false;
+    }
+    // start.sh records the tunnel's pid and restarts it from the new config
+    // as soon as the old process exits.
+    const pidFile = `${USQUE_CONFIG}.pid`;
+    let stopped = false;
+    try {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 1) {
+        process.kill(pid, "SIGTERM");
+        stopped = true;
+      }
+    } catch {
+      // No pid file: fall through to the process sweep.
+    }
+    if (!stopped) {
+      await runQuiet("pkill", ["-f", "usque .* socks"], 5000);
+    }
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      if (await portAnswers(WARP_SOCKS_PORT, WARP_SOCKS_HOST)) {
+        warpRotations += 1;
+        console.log(`duckai-bridge: WARP rotated (${warpRotations})`);
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    console.log("duckai-bridge: WARP tunnel did not come back");
+    return false;
+  })().finally(() => {
+    warpRotation = null;
+  });
+  return warpRotation;
+}
+
+/**
+ * One POST through curl, so it can leave through the WARP SOCKS5 tunnel.
+ * Node's fetch has no SOCKS support, and the tunnel is the only egress
+ * rotation can change. Headers are read off the front of curl's `-i` output,
+ * then the body streams as it arrives, which is what keeps SSE live.
+ */
+function curlPost(url, headers, body) {
+  return new Promise((resolve, reject) => {
+    const curlArgs = [
+      "-sS",
+      "--no-buffer",
+      "-i",
+      "--max-time",
+      "180",
+      "--socks5-hostname",
+      `${WARP_SOCKS_HOST}:${WARP_SOCKS_PORT}`,
+      "-X",
+      "POST",
+      "--data-binary",
+      "@-"
+    ];
+    for (const [name, value] of Object.entries(headers)) {
+      curlArgs.push("-H", `${name}: ${value}`);
+    }
+    curlArgs.push(url);
+    const child = spawn("curl", curlArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", (error) => reject(error));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(body);
+    let head = Buffer.alloc(0);
+    let settled = false;
+    const controllerRef = { controller: null };
+    const stream = new ReadableStream({
+      start(controller) {
+        controllerRef.controller = controller;
+      }
+    });
+    const close = () => {
+      try {
+        controllerRef.controller?.close();
+      } catch {
+        // Already closed or cancelled.
+      }
+    };
+    child.stdout.on("data", (chunk) => {
+      if (settled) {
+        try {
+          controllerRef.controller?.enqueue(new Uint8Array(chunk));
+        } catch {
+          // The consumer cancelled.
+        }
+        return;
+      }
+      head = Buffer.concat([head, chunk]);
+      const split = head.indexOf("\r\n\r\n");
+      if (split === -1) {
+        return;
+      }
+      const lines = head.subarray(0, split).toString("latin1").split("\r\n");
+      const statusMatch = /^HTTP\/[\d.]+ (\d+)/.exec(lines[0] ?? "");
+      const status = Number(statusMatch?.[1] ?? 0);
+      const responseHeaders = new Headers();
+      for (const line of lines.slice(1)) {
+        const colon = line.indexOf(":");
+        if (colon > 0) {
+          responseHeaders.append(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
+        }
+      }
+      const rest = head.subarray(split + 4);
+      settled = true;
+      if (rest.length > 0) {
+        controllerRef.controller?.enqueue(new Uint8Array(rest));
+      }
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: responseHeaders,
+        body: stream,
+        text: async () => {
+          const reader = stream.getReader();
+          const pieces = [];
+          let total = 0;
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) {
+              break;
+            }
+            pieces.push(value);
+            total += value.byteLength;
+          }
+          const joined = new Uint8Array(total);
+          let at = 0;
+          for (const piece of pieces) {
+            joined.set(piece, at);
+            at += piece.byteLength;
+          }
+          return new TextDecoder().decode(joined);
+        }
+      });
+    });
+    child.stdout.on("end", () => {
+      if (settled) {
+        close();
+      }
+    });
+    child.on("close", (code) => {
+      if (!settled) {
+        reject(new Error(stderr.trim() || `curl exited ${code}`));
+        return;
+      }
+      close();
+    });
+  });
+}
+
+/** Send one OpenCode request, through WARP when the tunnel is up. */
+async function opencodeSend(url, headers, body) {
+  if (OPENCODE_WARP && (await portAnswers(WARP_SOCKS_PORT, WARP_SOCKS_HOST))) {
+    try {
+      return await curlPost(url, headers, body);
+    } catch (error) {
+      console.log(`duckai-bridge: curl via WARP failed (${String(error)}); trying direct`);
+    }
+  }
+  return fetch(url, { method: "POST", headers, body });
+}
+
 /** One client-facing frame from an OpenCode chat chunk. */
 function opencodeParts(payload) {
   let text = "";
@@ -1113,33 +1346,58 @@ async function handleOpencodeRequest(modelEntry, messages, parsed, response, wan
     ...(wantsStream ? { stream_options: { include_usage: true } } : {}),
     ...(tools.reasoning ? { reasoning_effort: "low" } : {})
   };
+  const requestHeaders = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${auth.token}`,
+    "User-Agent": "opencode/latest/2.4.4/cli",
+    "x-opencode-client": "cli",
+    ...(auth.org === "" ? {} : { "x-opencode-org-id": auth.org })
+  };
+  const serialized = JSON.stringify(body);
   let upstream;
+  let upstreamFailure = null;
+  let retryAfter = null;
+  let rotated = false;
   try {
-    upstream = await fetch(OPENCODE_INFERENCE_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${auth.token}`,
-        "User-Agent": "opencode/latest/2.4.4/cli",
-        "x-opencode-client": "cli",
-        ...(auth.org === "" ? {} : { "x-opencode-org-id": auth.org })
-      },
-      body: JSON.stringify(body)
-    });
+    upstream = await opencodeSend(OPENCODE_INFERENCE_URL, requestHeaders, serialized);
+    if (!upstream.ok) {
+      const firstText = await upstream.text().catch(() => "");
+      upstreamFailure = opencodeError(firstText, upstream.status);
+      retryAfter = upstream.headers.get("retry-after");
+      if (upstreamFailure.status === 429) {
+        // The shared free pool is spent: leave from a new WARP address and try
+        // the same request again. Only one rotation per request, so a pool that
+        // is spent for the whole day still answers promptly.
+        rotated = await rotateWarp(`${modelEntry.id} free usage limit`);
+        if (rotated) {
+          upstream = await opencodeSend(OPENCODE_INFERENCE_URL, requestHeaders, serialized);
+          if (upstream.ok) {
+            upstreamFailure = null;
+          } else {
+            const secondText = await upstream.text().catch(() => "");
+            upstreamFailure = opencodeError(secondText, upstream.status);
+            retryAfter = upstream.headers.get("retry-after") ?? retryAfter;
+          }
+        }
+      }
+    }
   } catch (error) {
     send(response, 502, { error: `OpenCode did not answer: ${String(error)}` });
     return;
   }
 
-  if (!upstream.ok) {
-    const text = await upstream.text().catch(() => "");
-    const failure = opencodeError(text, upstream.status);
-    const retry = upstream.headers.get("retry-after");
-    if (retry !== null) {
-      response.setHeader("retry-after", retry);
+  if (upstreamFailure !== null) {
+    if (retryAfter !== null) {
+      response.setHeader("retry-after", retryAfter);
     }
-    send(response, failure.status, { error: failure.message });
+    if (rotated) {
+      response.setHeader("x-opencode-warp-rotated", "1");
+    }
+    send(response, upstreamFailure.status, { error: upstreamFailure.message });
     return;
+  }
+  if (rotated) {
+    response.setHeader("x-opencode-warp-rotated", "1");
   }
 
   const contentType = upstream.headers.get("content-type") ?? "";

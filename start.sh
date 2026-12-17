@@ -23,7 +23,10 @@ if [ "$use_warp" = "1" ]; then
     echo "study-notes-api: starting WARP SOCKS5 proxy on 127.0.0.1:1080"
     (
       while true; do
-        usque -c "$CONFIG" socks --http2 --always-reconnect -b 127.0.0.1 -p 1080
+        usque -c "$CONFIG" socks --http2 --always-reconnect -b 127.0.0.1 -p 1080 &
+        child=$!
+        echo "$child" > "$CONFIG.pid"
+        wait "$child"
         echo "study-notes-api: WARP proxy exited, restarting"
         sleep 2
       done
